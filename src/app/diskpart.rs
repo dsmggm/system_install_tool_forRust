@@ -579,15 +579,19 @@ pub fn one_click_script(
 
 /// 规划分区（← `one_click_partition`）：清除磁盘并按指定方案重新分区
 ///
-/// `assigned_letters` 会写入实际分配结果（对应 Python 出参字典）。
+/// **盘符一律由系统自动分配（裸 `assign`）**：不在脚本里写 `assign letter=X`，
+/// 也不预先探测/记录/显示任何字母。盘符是执行那一刻的系统状态，提前算好
+/// 再写死会在 `clean` → `create` → `assign` 之间撞上 WinPE 的自动挂载，
+/// 表现为「指定的驱动器号对于分配不可用」。
+///
+/// 后续要用引导/系统分区盘符的地方，改为分区完成后按分区重新识别
+/// （见 `ui::app::wait_for_partition_letters`），不再依赖本函数的返回值。
 pub fn one_click_partition(
     disk_number: u32,
     style: &str,
     esp_enabled: bool,
     esp_size_mb: i64,
     data_parts: Option<&[DataPartSpec]>,
-    fixed_letters: bool,
-    assigned_letters: &mut AssignedLetters,
 ) -> DiskpartResult {
     let parts_desc = match data_parts {
         None => "None".to_string(),
@@ -602,7 +606,7 @@ pub fn one_click_partition(
         ),
     };
     log::warn!(
-        "规划分区: 磁盘 {disk_number}, 分区表={style}, ESP={}, 数据分区方案={parts_desc}, 动态盘符={fixed_letters}",
+        "规划分区: 磁盘 {disk_number}, 分区表={style}, ESP={}, 数据分区方案={parts_desc}, 盘符=系统自动分配",
         if esp_enabled {
             format!("启用({esp_size_mb}MB)")
         } else {
@@ -610,23 +614,22 @@ pub fn one_click_partition(
         }
     );
 
-    let mut used = get_used_letters();
-    let (commands, assigned) = one_click_script(
+    // fixed_letters 恒为 false：底层 one_click_script 因此对所有分区只写裸
+    // `assign`。used 保留空集合即可（裸 assign 分支不读取它）。
+    let mut unused = HashSet::new();
+    let (commands, _assigned) = one_click_script(
         disk_number,
         style,
         esp_enabled,
         esp_size_mb,
         data_parts,
-        fixed_letters,
-        &mut used,
+        false,
+        &mut unused,
     );
-    *assigned_letters = assigned;
 
     let ok = run_diskpart(&commands, DEFAULT_TIMEOUT);
     if ok.0 {
-        log::info!(
-            "规划分区完成: 磁盘 {disk_number}, 分配盘符={assigned_letters:?}"
-        );
+        log::info!("规划分区完成: 磁盘 {disk_number}（盘符由系统自动分配，稍后按分区重新识别）");
     } else {
         log::error!("规划分区失败: 磁盘 {disk_number}");
     }
@@ -793,7 +796,9 @@ mod tests {
         assert!(get_used_letters().contains(&'C'));
     }
 
-    /// ← Python one_click_partition 黄金脚本（GPT + ESP + 两数据分区 + 动态盘符）
+    /// ← 底层 one_click_script 黄金脚本（GPT + ESP + 两数据分区 + fixed 分支）。
+    /// 注意：GUI 规划分区入口已固定走 fixed=false（裸 assign），本用例只保证
+    /// 底层纯函数在显式要求固定盘符时仍行为正确。
     /// 已占用 {C,D,E} → ESP=Z、数据=F、G（A/B 恒跳过，C/D/E 被占）
     #[test]
     fn oneclick_gpt_esp_two_parts_golden() {

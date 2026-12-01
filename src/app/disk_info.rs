@@ -81,7 +81,7 @@ pub struct PartitionInfo {
 }
 
 /// 单个物理磁盘信息（结构与 GetDiskInfo.main() 返回的 dict 逐键对应）
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiskInfo {
     pub model: String,
     pub size: String,
@@ -390,12 +390,25 @@ fn style(h: HANDLE) -> String {
     }
 }
 
-// GPT 分区类型 GUID（磁盘原始字节序，对照 GetDiskInfo.py 常量）
+// GPT 分区类型 GUID（磁盘原始字节序：Data1/Data2/Data3 小端 + Data4 原序）。
+// 对照微软 PARTITION_*_GUID 定义，勿再抄错——`parse_layout` 靠这些常量
+// 把 MSR/ESP 标成元数据分区，抄错会把 MSR 当数据分区，后续 assign 必然失败：
+//   ESP      C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+//   MSR      E3C9E316-0B5C-4DB8-817D-F92DF00215AE
+//   BASIC    EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+//   RECOVERY DE94BBA4-06D1-4D40-A16A-BFD50179D6AC
 const GPT_ESP: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
     0x3B,
 ];
 const GPT_MSR: [u8; 16] = [
+    0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
+    0xAE,
+];
+/// 历史误抄值 `E3AFD4E0-768F-11DA-8E3E-005056C00008`（非标准 MSR GUID）。
+/// 早期版本用它当 MSR，导致真实 MSR 被识别成 "Unknown" 而误选为系统分区。
+/// 保留作兼容别名，覆盖个别工具/虚拟环境仍返回该值的情形。
+const GPT_MSR_LEGACY: [u8; 16] = [
     0xE0, 0xD4, 0xAF, 0xE3, 0x8F, 0x76, 0xDA, 0x11, 0x8E, 0x3E, 0x00, 0x50, 0x56, 0xC0, 0x00,
     0x08,
 ];
@@ -404,6 +417,11 @@ const GPT_BASIC: [u8; 16] = [
     0xC7,
 ];
 const GPT_RECOVERY: [u8; 16] = [
+    0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6,
+    0xAC,
+];
+/// 历史误抄值（末两字节为 F6 B2），同样保留作兼容别名。
+const GPT_RECOVERY_LEGACY: [u8; 16] = [
     0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xF6,
     0xB2,
 ];
@@ -462,11 +480,11 @@ fn parse_layout(raw: &[u8]) -> Vec<PartEntry> {
             guid.copy_from_slice(&raw[base + 32..base + 48]);
             if guid == GPT_ESP {
                 "ESP"
-            } else if guid == GPT_MSR {
+            } else if guid == GPT_MSR || guid == GPT_MSR_LEGACY {
                 "MSR"
             } else if guid == GPT_BASIC {
                 "Basic Data"
-            } else if guid == GPT_RECOVERY {
+            } else if guid == GPT_RECOVERY || guid == GPT_RECOVERY_LEGACY {
                 "Recovery"
             } else {
                 "Unknown"
@@ -921,6 +939,66 @@ mod tests {
         assert_eq!(mbr_type_name(0xEE), "GPT Protective");
         assert_eq!(mbr_type_name(0x0B), "FAT32");
         assert_eq!(mbr_type_name(0x83), "0x83");
+    }
+
+    /// 用微软文档里的**标准 GUID 原始字节**（不引用被测常量）验证常量没抄错。
+    /// 历史 bug：GPT_MSR 曾被写成 E3AFD4E0-…，导致真实 MSR 被标成 Unknown，
+    /// 分区后被误当系统分区、assign 报「没有指定卷」、安装中止。
+    #[test]
+    fn gpt_guid_constants_match_microsoft_spec() {
+        // C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+        let esp: [u8; 16] = [
+            0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+            0xC9, 0x3B,
+        ];
+        // E3C9E316-0B5C-4DB8-817D-F92DF00215AE
+        let msr: [u8; 16] = [
+            0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02,
+            0x15, 0xAE,
+        ];
+        // EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+        let basic: [u8; 16] = [
+            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26,
+            0x99, 0xC7,
+        ];
+        // DE94BBA4-06D1-4D40-A16A-BFD50179D6AC
+        let recovery: [u8; 16] = [
+            0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79,
+            0xD6, 0xAC,
+        ];
+        assert_eq!(GPT_ESP, esp);
+        assert_eq!(GPT_MSR, msr, "MSR GUID 必须是标准值");
+        assert_eq!(GPT_BASIC, basic);
+        assert_eq!(GPT_RECOVERY, recovery);
+
+        // 真实磁盘字节喂给 parse_layout，四类都要被正确归类。
+        let raw = make_layout(
+            1,
+            &[
+                (2_097_152, 943_718_400, 1, esp),
+                (945_815_552, 16_777_216, 2, msr),
+                (962_592_768, 214_749_413_376, 3, basic),
+                (215_712_006_144, 296_397_118_976, 4, recovery),
+            ],
+        );
+        let parts = parse_layout(&raw);
+        let types: Vec<&str> = parts.iter().map(|p| p.ptype.as_str()).collect();
+        assert_eq!(types, vec!["ESP", "MSR", "Basic Data", "Recovery"]);
+    }
+
+    /// 旧的错误 MSR/Recovery GUID 仍被识别（兼容别名，不退化成 Unknown）。
+    #[test]
+    fn legacy_gpt_guids_still_recognized() {
+        let raw = make_layout(
+            1,
+            &[
+                (0, 16_777_216, 1, GPT_MSR_LEGACY),
+                (16_777_216, 100_000_000, 2, GPT_RECOVERY_LEGACY),
+            ],
+        );
+        let parts = parse_layout(&raw);
+        let types: Vec<&str> = parts.iter().map(|p| p.ptype.as_str()).collect();
+        assert_eq!(types, vec!["MSR", "Recovery"]);
     }
 
     /// 容量取值优先级：LENGTH_INFO → GEOMETRY → 0（← Python `_size`）

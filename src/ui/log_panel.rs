@@ -32,6 +32,11 @@ const STYLE_ERROR: usize = 3;
 
 static QUEUE: Mutex<VecDeque<QueuedLine>> = Mutex::new(VecDeque::new());
 
+/// 面板最多保留的日志行数。超过时裁掉最旧的行，避免 TextBuffer
+/// 随当天日志不断写入而无限增长拖慢窗口。
+/// 注意：只裁**显示**，磁盘上当天 `debug.log` 与历史日期归档始终完整保留。
+const MAX_PANEL_LINES: i32 = 2000;
+
 fn style_of(level: Level) -> usize {
     match level {
         Level::Debug | Level::Trace => STYLE_DEBUG,
@@ -132,10 +137,49 @@ impl LogPanel {
         }
         self.text_buf.append(&text);
         self.style_buf.append(&style);
+        self.trim_old_lines();
         // 自动滚动到底部（对应 Python `_append` 的 yview_moveto(1.0)）
         if self.visible {
             let n = self.text_buf.count_lines(0, self.text_buf.length());
             self.display.scroll(n, 0);
+        }
+        self.display.redraw();
+    }
+
+    /// 面板行数超过上限时，从头部删掉最旧的若干行（text/style 缓冲同步裁剪）。
+    ///
+    /// 只影响显示缓冲，不动磁盘上的日志文件。
+    fn trim_old_lines(&mut self) {
+        let end = self.text_buf.length();
+        let total = self.text_buf.count_lines(0, end);
+        if total <= MAX_PANEL_LINES {
+            return;
+        }
+        // 用 line_end 逐行推进到「第 total-MAX 行」末尾，作为删除边界。
+        // 逐行推进而不是按字符数估算，保证落在换行处，不会切断某行。
+        let mut pos = 0;
+        for _ in 0..(total - MAX_PANEL_LINES) {
+            let next = self.text_buf.line_end(pos) + 1;
+            if next <= pos || next > end {
+                break;
+            }
+            pos = next;
+        }
+        if pos > 0 {
+            self.text_buf.remove(0, pos);
+            self.style_buf.remove(0, pos);
+        }
+    }
+
+    /// 「清空日志」时同步清空面板显示（磁盘文件由 logging::clear_log_file 处理）。
+    pub fn clear_display(&mut self) {
+        let end = self.text_buf.length();
+        if end > 0 {
+            self.text_buf.remove(0, end);
+        }
+        let send = self.style_buf.length();
+        if send > 0 {
+            self.style_buf.remove(0, send);
         }
         self.display.redraw();
     }

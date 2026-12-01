@@ -1,6 +1,6 @@
 [package]
 name = "sks_installer"
-version = "2.0.0"
+version = "2.1.2"
 edition = "2021"
 description = "硕科斯系统安装工具"
 

@@ -261,8 +261,10 @@ impl DiskRowUi {
         }));
         draw::draw_rounded_rect(x, y, w, h, 4);
         draw::set_font(theme::ui_font(), BTN_FONT_SIZE);
+        // 文字色：深色下按钮底是亮蓝（INPUT_BG），沿用主色蓝字会「蓝底蓝字」
+        // 看不清，用 BUTTON_INK（深色近白 / 浅色主色蓝）；禁用态仍用 MUTED。
         draw::set_draw_color(theme::rgb(if enabled {
-            theme::PRIMARY()
+            theme::BUTTON_INK()
         } else {
             theme::MUTED()
         }));

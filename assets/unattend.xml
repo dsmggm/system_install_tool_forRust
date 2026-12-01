@@ -265,11 +265,6 @@ $scripts = @(
 		# 密码永不过期
 		Set-LocalUser -Name "%username%" -PasswordNeverExpires $true
 	};
-	{
-		# 移动调试工具到桌面
-		$desk = [Environment]::GetFolderPath('Desktop');
-		Move-Item -Path 'C:\Windows\panther\TestTools' -Destination $desk
-	};
 );
 
 &amp; {

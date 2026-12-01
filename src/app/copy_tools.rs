@@ -1,11 +1,17 @@
-//! 调试工具复制（← `copy_tools.py`）
+//! 调试工具复制（← `copy_tools.py`，2.1.0 流程优化）
 //!
-//! 将用户配置的 Tools 文件夹复制到 `<目标盘符>\Windows\panther\TestTools`。
+//! 将用户配置的 Tools 文件夹**直接**复制到目标系统的公共桌面：
+//! `<目标 Windows 分区>:\Users\Public\Desktop\TestTools`（所有用户可见）。
+//! 2.1.0 起不再经 `Windows\panther\TestTools` 中转，也不再依赖
+//! unattend.xml 的 `FirstLogon.ps1` 把工具搬到桌面。
+//!
+//! `windows_partition` 是**安装时**目标系统 Windows 分区的盘符（WinPE 下
+//! 常为 D:/E:），新系统启动后它就是 C:，即 `C:\Users\Public\Desktop\TestTools`。
+//! 因此这里必须拼成盘符开头的**绝对路径**；旧版 `C:Windows\panther\...`
+//! 是 Python `os.path.join("C:", ...)` 的盘符相对写法，在 WinPE 里会按
+//! 「该盘当前目录」解析，落点不可靠。
+//!
 //! 未配置或源不存在 → 跳过（视为成功，不影响安装流程）。
-//!
-//! 注意：Python `os.path.join("C:", "Windows", ...)` 得到盘符相对路径
-//! `"C:Windows\panther\TestTools"`（首段拼接不加反斜杠）—— 此处保持同样的
-//! 字符串构造，最终由 Windows API 按盘符当前目录语义解析。
 //!
 //! 注：本模块**不启动任何子进程**（仅目录/文件复制），无黑色控制台窗口风险。
 
@@ -17,6 +23,10 @@ use std::path::Path;
 
 /// 进度回调（对应 Python `progress_callback(status: str, progress: int)`）
 pub type ProgressFn<'a> = &'a dyn Fn(&str, i32);
+
+/// 公共桌面上的工具文件夹名（保持与 2.0 一致：桌面上是 `TestTools` 文件夹，
+/// 而不是把工具文件散铺到桌面根目录；`run_after` 默认路径也依赖这一层）
+const TESTTOOLS_DIR: &str = "TestTools";
 
 /// 获取 Tools 源目录（← `get_tools_source_dir`）
 ///
@@ -37,16 +47,18 @@ pub fn get_tools_source_dir(source_path: &str) -> Option<String> {
     None
 }
 
-/// 目标目录构造（← `os.path.join(partition, "Windows", "panther", "TestTools")`）
+/// 目标目录：`<盘符>:\Users\Public\Desktop\TestTools`
 ///
-/// Python：`"C:" + "Windows" + ...` —— 盘符后直接拼接（ntpath 不加分隔符），
-/// 与 `rstrip("\\")` + 不足冒号补冒号的预处理一一对应。
-fn panther_target_dir(windows_partition: &str) -> String {
-    let mut p = windows_partition.trim_end_matches('\\').to_string();
-    if !p.ends_with(':') {
-        p.push(':');
-    }
-    format!("{p}Windows\\panther\\TestTools")
+/// 盘符规范化：去首尾空白 / 尾部反斜杠 → 不足冒号补冒号 → 拼绝对子路径。
+/// `C:` / `C:\` / `C` 都归一为 `C:\...`。
+pub fn public_desktop_target_dir(windows_partition: &str) -> String {
+    let raw = windows_partition.trim().trim_end_matches('\\');
+    let drive = if raw.ends_with(':') {
+        raw.to_string()
+    } else {
+        format!("{raw}:")
+    };
+    format!("{drive}\\Users\\Public\\Desktop\\{TESTTOOLS_DIR}")
 }
 
 /// 递归复制目录（← `shutil.copytree(..., dirs_exist_ok=True)` 的合并语义）
@@ -67,18 +79,18 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 将 Tools 文件夹复制到目标系统的 Windows\panther 目录下（← `copy_tools_to_panther`）
+/// 将 Tools 文件夹复制到目标系统的公共桌面（← `copy_tools_to_panther`）
 ///
 /// 返回 `(成功标志, 输出文本)`，与 Python 元组一致：
 /// - 未配置/未找到源 → `(true, "未配置或未找到…跳过…")`
 /// - 复制成功 → `(true, "调试工具已复制到 …")`
 /// - 异常 → `(false, "复制调试工具失败: …")`
-pub fn copy_tools_to_panther(
+pub fn copy_tools_to_public_desktop(
     windows_partition: &str,
     progress_callback: Option<ProgressFn<'_>>,
     source_path: &str,
 ) -> (bool, String) {
-    log::info!("开始复制调试工具到目标系统 panther 目录");
+    log::info!("开始复制调试工具到目标系统公共桌面");
     match copy_inner(windows_partition, progress_callback, source_path) {
         Ok(msg) => (true, msg),
         Err(e) => {
@@ -93,7 +105,7 @@ fn copy_inner(
     progress_callback: Option<ProgressFn<'_>>,
     source_path: &str,
 ) -> Result<String, String> {
-    let target_dir = panther_target_dir(windows_partition);
+    let target_dir = public_desktop_target_dir(windows_partition);
 
     let source_dir = match get_tools_source_dir(source_path) {
         Some(d) => d,
@@ -135,23 +147,30 @@ fn copy_core(
 mod tests {
     use super::*;
 
-    /// Python `os.path.join("C:", "Windows", "panther", "TestTools")`：
-    /// 盘符后不加分隔符 → `C:Windows\panther\TestTools`
+    /// 2.1.0：目标必须是目标系统的公共桌面绝对路径，且不再经过 panther。
     #[test]
-    fn target_dir_matches_python_ntpath_join() {
+    fn target_dir_is_public_desktop() {
         assert_eq!(
-            panther_target_dir("C:"),
-            "C:Windows\\panther\\TestTools"
-        );
-        // rstrip("\\") + 补冒号
-        assert_eq!(
-            panther_target_dir("D:\\"),
-            "D:Windows\\panther\\TestTools"
+            public_desktop_target_dir("C:"),
+            r"C:\Users\Public\Desktop\TestTools"
         );
         assert_eq!(
-            panther_target_dir("E"),
-            "E:Windows\\panther\\TestTools"
+            public_desktop_target_dir("D:\\"),
+            r"D:\Users\Public\Desktop\TestTools"
         );
+        assert_eq!(
+            public_desktop_target_dir("E"),
+            r"E:\Users\Public\Desktop\TestTools"
+        );
+        assert_eq!(
+            public_desktop_target_dir(r" C:\ "),
+            r"C:\Users\Public\Desktop\TestTools"
+        );
+        for p in ["C:", "D:\\", "E"] {
+            let dir = public_desktop_target_dir(p);
+            assert!(!dir.to_lowercase().contains("panther"), "{dir}");
+            assert!(dir.starts_with(&format!("{}:", p.chars().next().unwrap())), "{dir}");
+        }
     }
 
     /// 源目录判定三分支
@@ -166,7 +185,7 @@ mod tests {
     /// 未配置源 → 跳过且成功，不产生任何文件
     #[test]
     fn skip_when_not_configured() {
-        let (ok, msg) = copy_tools_to_panther("C:", None, "");
+        let (ok, msg) = copy_tools_to_public_desktop("C:", None, "");
         assert!(ok);
         assert_eq!(msg, "未配置或未找到 Tools 源路径，跳过复制调试工具");
     }

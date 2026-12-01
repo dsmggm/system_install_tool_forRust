@@ -142,31 +142,31 @@ pub mod light {
 /// 深色主题配色
 pub mod dark {
     use super::Rgb;
-    pub const BG: Rgb = (0x15, 0x17, 0x1E);
+    pub const BG: Rgb = (0x16, 0x22, 0x46);
     /// 渐变停靠点①（顶部）：明显蓝调
-    pub const BG_TOP: Rgb = (0x25, 0x31, 0x4E);
+    pub const BG_TOP: Rgb = (0x3C, 0x52, 0xA8);
     /// 渐变停靠点②（中部过渡）
-    pub const BG_MID: Rgb = (0x1A, 0x20, 0x30);
+    pub const BG_MID: Rgb = (0x24, 0x36, 0x7C);
     /// 渐变停靠点③（底部，近黑中性）
-    pub const BG_BOTTOM: Rgb = (0x12, 0x13, 0x18);
-    pub const CARD: Rgb = (0x20, 0x23, 0x2D);
+    pub const BG_BOTTOM: Rgb = (0x11, 0x19, 0x38);
+    pub const CARD: Rgb = (0x20, 0x33, 0x6C);
     /// 毛玻璃卡片：明显亮于渐变底，模拟深色磨砂
-    pub const GLASS_CARD: Rgb = (0x28, 0x2F, 0x43);
-    pub const INPUT_BG: Rgb = (0x2B, 0x2F, 0x3A);
-    pub const BORDER: Rgb = (0x38, 0x3D, 0x4A);
-    pub const TEXT: Rgb = (0xE4, 0xE8, 0xF2);
-    pub const MUTED: Rgb = (0x92, 0x99, 0xAD);
-    pub const PRIMARY: Rgb = (0x4D, 0x8E, 0xF7);
-    pub const PRIMARY_DARK: Rgb = (0x2F, 0x70, 0xE0);
-    pub const PRIMARY_HOVER: Rgb = (0x71, 0xA3, 0xFA);
-    pub const HOVER_SOFT: Rgb = (0x39, 0x3F, 0x51);
-    pub const PRESS_SOFT: Rgb = (0x31, 0x36, 0x45);
-    pub const PRIMARY_SOFT: Rgb = (0x2B, 0x33, 0x45);
-    pub const SUCCESS: Rgb = (0x3E, 0xD6, 0x8C);
-    pub const WARN: Rgb = (0xF4, 0xB8, 0x4A);
-    pub const DANGER: Rgb = (0xF0, 0x6B, 0x6B);
-    pub const HEADER_BG: Rgb = (0x1A, 0x1D, 0x25);
-    pub const SELECTION: Rgb = (0x2E, 0x46, 0x74);
+    pub const GLASS_CARD: Rgb = (0x2B, 0x42, 0x88);
+    pub const INPUT_BG: Rgb = (0x2F, 0x4B, 0x96);
+    pub const BORDER: Rgb = (0x53, 0x6E, 0xBC);
+    pub const TEXT: Rgb = (0xF6, 0xF9, 0xFF);
+    pub const MUTED: Rgb = (0xAC, 0xBF, 0xEC);
+    pub const PRIMARY: Rgb = (0x3B, 0x7B, 0xFF);
+    pub const PRIMARY_DARK: Rgb = (0x24, 0x5C, 0xE6);
+    pub const PRIMARY_HOVER: Rgb = (0x6E, 0x9F, 0xFF);
+    pub const HOVER_SOFT: Rgb = (0x3A, 0x54, 0xA6);
+    pub const PRESS_SOFT: Rgb = (0x1C, 0x2A, 0x60);
+    pub const PRIMARY_SOFT: Rgb = (0x32, 0x4E, 0x9E);
+    pub const SUCCESS: Rgb = (0x2A, 0xE3, 0x9B);
+    pub const WARN: Rgb = (0xFF, 0xC0, 0x3C);
+    pub const DANGER: Rgb = (0xFF, 0x66, 0x77);
+    pub const HEADER_BG: Rgb = (0x1B, 0x29, 0x58);
+    pub const SELECTION: Rgb = (0x40, 0x60, 0xB4);
 }
 
 /// 当前主题的配色（返回当前主题的值）
@@ -195,6 +195,11 @@ mod current {
     pub fn danger() -> Rgb { if is_dark() { super::dark::DANGER } else { super::light::DANGER } }
     pub fn header_bg() -> Rgb { if is_dark() { super::dark::HEADER_BG } else { super::light::HEADER_BG } }
     pub fn selection() -> Rgb { if is_dark() { super::dark::SELECTION } else { super::light::SELECTION } }
+    /// 次级/文字按钮的文字色。深色下按钮底是亮蓝（INPUT_BG），沿用主色蓝字
+    /// 会「蓝底蓝字」几乎看不清，所以深色改用近白（与正文同色）；浅色沿用
+    /// 主色蓝，保持原有观感。它不是调色板角色色，主题切换时由
+    /// `restyle_widget` 的按钮分支按当前主题重新计算。
+    pub fn button_ink() -> Rgb { if is_dark() { super::dark::TEXT } else { super::light::PRIMARY } }
 }
 
 // 导出当前主题的配色函数
@@ -219,6 +224,8 @@ pub fn WARN() -> Rgb { current::warn() }
 pub fn DANGER() -> Rgb { current::danger() }
 pub fn HEADER_BG() -> Rgb { current::header_bg() }
 pub fn SELECTION() -> Rgb { current::selection() }
+/// 次级/文字按钮的文字色（深色近白、浅色主色蓝），见 `current::button_ink`。
+pub fn BUTTON_INK() -> Rgb { current::button_ink() }
 
 // ==================== 主题切换时控件颜色重映射 ====================
 
@@ -255,9 +262,15 @@ const ROLE_PAIRS: [(Rgb, Rgb); 21] = [
 /// 找不到（非主题调色板颜色，例如纯白/纯黑按钮字、透明底）时返回 `None`，
 /// 调用方应跳过不改。
 fn remap_role(color: Color) -> Option<Color> {
+    remap_role_with(color, is_dark())
+}
+
+/// 与 `remap_role` 同逻辑，但主题方向由参数显式指定，方便单测不依赖
+/// 全局主题状态（并行测试之间也不会互相干扰）。
+fn remap_role_with(color: Color, dark: bool) -> Option<Color> {
     let (r, g, b) = color.to_rgb();
     // alpha 都是 255 时 to_rgb 才等价；本工程所有主题色都经 rgb() 构造。
-    let target = if is_dark() {
+    let target = if dark {
         ROLE_PAIRS
             .iter()
             .find(|(light, _)| *light == (r, g, b))
@@ -278,6 +291,8 @@ fn remap_role(color: Color) -> Option<Color> {
 /// - `label_color()`（文字色）：重映射，但**跳过纯白**——主按钮的
 ///   "白字"是有意为之（深浅两态都用白），不能被映射成卡片底色；
 /// - Input 的 `text_color()`（输入文字色）单独处理（属于 InputExt）；
+/// - Choice 的 `text_color()`（下拉框当前项文字色）单独处理（属于
+///   MenuExt，既不是 label_color 也不是 InputExt）；
 /// - Tree 的 `set_item_label_fgcolor()`（树节点文字色）单独处理，
 ///   它由 FLTK 内部绘制，不属于普通控件 label。
 pub fn refresh_tree<W: WidgetExt>(w: &mut W) {
@@ -310,10 +325,38 @@ fn restyle_widget<W: WidgetExt>(w: &mut W) {
             w.set_label_color(c);
         }
     }
+    // 次级/文字按钮：深浅两态的文字语义不同（深色近白、浅色主色蓝），
+    // ROLE_PAIRS 的 PRIMARY 角色映射到深色仍是蓝色，无法表达这个差异
+    // （亮蓝底 + 蓝字几乎看不清）。这里按「软底」识别出次级/文字按钮，
+    // 直接用当前主题重算文字色，覆盖上面的通用重映射结果；主按钮底色是
+    // PRIMARY 系、分段按钮是透明底，都不会命中，白字保持不变。
+    if let Some(mut btn) = Button::from_dyn_widget(&*w) {
+        let bg = btn.color().to_rgb();
+        if bg == current::input_bg()
+            || bg == current::primary_soft()
+            || bg == current::press_soft()
+        {
+            btn.set_label_color(rgb(current::button_ink()));
+        }
+    }
     // 输入框文字色
     if let Some(mut input) = Input::from_dyn_widget(w) {
         if let Some(c) = remap_role(input.text_color()) {
             input.set_text_color(c);
+        }
+    }
+    // 下拉框当前项文字色（MenuExt::text_color）。
+    // 【为什么必须单独处理】Fl_Choice 显示选中项时用的是控件自身的
+    // textcolor()，它既不属于 WidgetExt::label_color()，也不是 InputExt，
+    // 上面两条分支都覆盖不到。此前深色切浅色时它会残留深色主题的近白
+    // 文字，而底色已被重映射成浅色 → 「镜像」「系统安装硬盘」下拉框
+    // 选中后出现白字浅底、完全看不清。Gtk scheme 下 FLTK 正是用
+    // textcolor() 画这个文字，所以这里必须按角色重映射。
+    // `Choice::from_dyn_widget` 走 C++ dynamic_cast，非 Choice 控件返回
+    // None，不会误改其它控件。
+    if let Some(mut choice) = Choice::from_dyn_widget(&*w) {
+        if let Some(c) = remap_role(choice.text_color()) {
+            choice.set_text_color(c);
         }
     }
     // 树节点文字色（FLTK 内部绘制，与控件 label 色无关）
@@ -446,7 +489,7 @@ pub fn secondary_button(txt: &str) -> Button {
     b.set_down_frame(FrameType::RFlatBox);
     b.set_color(rgb(current::input_bg()));
     b.set_selection_color(rgb(current::press_soft()));
-    b.set_label_color(rgb(current::primary()));
+    b.set_label_color(rgb(current::button_ink()));
     b.set_label_size(12);
     b.set_align(Align::Center | Align::Inside);
     add_hover_effect(&mut b, current::primary_soft());
@@ -460,7 +503,7 @@ pub fn ghost_button(txt: &str) -> Button {
     b.set_down_frame(FrameType::RFlatBox);
     b.set_color(rgb(current::input_bg()));
     b.set_selection_color(rgb(current::press_soft()));
-    b.set_label_color(rgb(current::primary()));
+    b.set_label_color(rgb(current::button_ink()));
     b.set_label_size(12);
     b.set_align(Align::Center | Align::Inside);
     add_hover_effect(&mut b, current::primary_soft());
@@ -540,6 +583,14 @@ pub fn style_choice(c: &mut Choice) {
     c.set_color(rgb(current::input_bg()));
     c.set_text_color(rgb(current::text()));
     c.set_text_size(12);
+    // 弹出菜单里「当前项 / 鼠标悬停项」的高亮底色。
+    // FLTK 的 Fl_Menu_Item::draw 在 selected 时用 selection_color() 填满
+    // 整行，文字取 fl_contrast(FL_FOREGROUND_COLOR, selection_color())；
+    // 默认的 FL_GRAY 在深色主题下会把对比色算成近白字、浅灰底，看着发白。
+    // 显式绑定主题 SELECTION（浅蓝 / 深蓝）后，浅色是深字浅蓝底、深色是
+    // 白字深蓝底，两档都清晰；且它是调色板角色色，切换主题时会被
+    // restyle_widget 自动重映射。
+    c.set_selection_color(rgb(current::selection()));
 }
 
 /// 复选框样式（仅统一文字颜色/字号）。
@@ -680,3 +731,97 @@ pub fn apply_dwm_titlebar<W: WindowExt>(win: &W) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn apply_dwm_titlebar<W: WindowExt>(_win: &W) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 防回归：Choice 的选中项文字色是 MenuExt::text_color，主题切换时
+    /// 必须能从「深色近白」映射回「浅色深字」。漏掉这一步时白色主题下
+    /// 「镜像」「系统安装硬盘」下拉框选中后就是白字浅底、无法看清。
+    #[test]
+    fn choice_text_color_remaps_both_directions() {
+        assert_eq!(
+            remap_role_with(rgb(dark::TEXT), false).map(|c| c.to_rgb()),
+            Some(light::TEXT)
+        );
+        assert_eq!(
+            remap_role_with(rgb(light::TEXT), true).map(|c| c.to_rgb()),
+            Some(dark::TEXT)
+        );
+    }
+
+    /// Choice 弹出菜单的高亮底色也必须是可双向重映射的主题角色色，
+    /// 否则深色/浅色切换后会残留另一档的蓝色。
+    #[test]
+    fn choice_selection_color_remaps_both_directions() {
+        assert_eq!(
+            remap_role_with(rgb(dark::SELECTION), false).map(|c| c.to_rgb()),
+            Some(light::SELECTION)
+        );
+        assert_eq!(
+            remap_role_with(rgb(light::SELECTION), true).map(|c| c.to_rgb()),
+            Some(dark::SELECTION)
+        );
+    }
+
+    /// 真正的非调色板颜色（自定义 RGB）应原样保留。
+    #[test]
+    fn non_palette_color_is_left_alone() {
+        let custom = rgb((0x12, 0x34, 0x56));
+        assert!(remap_role_with(custom, true).is_none());
+        assert!(remap_role_with(custom, false).is_none());
+    }
+
+    /// 纯白 (255,255,255) 恰好等于 light::CARD，会被当成卡片底色映射。
+    /// 这就是 restyle_widget 的 label_color 分支必须显式跳过 Color::White
+    /// 的原因：主按钮的「白字」如果参与映射，深色主题下会变成卡片底色。
+    #[test]
+    fn white_matches_light_card_and_needs_explicit_skip() {
+        assert_eq!(
+            remap_role_with(Color::White, true).map(|c| c.to_rgb()),
+            Some(dark::CARD)
+        );
+    }
+
+    /// 端到端防回归：真实创建 Choice 与按钮，走「深色创建 → 切浅色 →
+    /// refresh_tree → 再切回深色」，验证下拉框选中项文字、弹出菜单高亮底，
+    /// 以及次级/文字按钮在深浅两态的文字色都跟着换档。
+    /// 分别覆盖「白色主题下拉框白字浅底」与「深色主题按钮蓝底蓝字」
+    /// 两条看不清的复现路径。
+    #[test]
+    fn refresh_tree_updates_choice_and_button_colors_on_theme_switch() {
+        let _app = app::App::default();
+        ThemeMode::set(ThemeMode::Dark);
+        let mut c = Choice::default();
+        style_choice(&mut c);
+        assert_eq!(c.text_color().to_rgb(), dark::TEXT);
+        assert_eq!(c.selection_color().to_rgb(), dark::SELECTION);
+
+        let mut secondary = secondary_button("加载方案");
+        let mut ghost = ghost_button("显示日志");
+        let primary = primary_button("开始安装");
+        assert_eq!(secondary.label_color().to_rgb(), dark::TEXT, "深色次级按钮文字应为近白");
+        assert_eq!(ghost.label_color().to_rgb(), dark::TEXT, "深色文字按钮文字应为近白");
+        // Color 未实现 Debug，这里用 assert! 而不是 assert_eq!。
+        assert!(primary.label_color() == Color::White, "主按钮始终是纯白字");
+
+        ThemeMode::set(ThemeMode::Light);
+        refresh_tree(&mut c);
+        assert_eq!(c.text_color().to_rgb(), light::TEXT, "白色主题下 Choice 文字必须是深色");
+        assert_eq!(c.selection_color().to_rgb(), light::SELECTION);
+        refresh_tree(&mut secondary);
+        refresh_tree(&mut ghost);
+        assert_eq!(secondary.label_color().to_rgb(), light::PRIMARY, "浅色次级按钮文字应为主色蓝");
+        assert_eq!(ghost.label_color().to_rgb(), light::PRIMARY);
+
+        // 浅色启动的按钮切回深色：必须变近白，不能残留蓝色（用户复现路径）。
+        ThemeMode::set(ThemeMode::Dark);
+        refresh_tree(&mut secondary);
+        refresh_tree(&mut ghost);
+        assert_eq!(secondary.label_color().to_rgb(), dark::TEXT, "浅色→深色后次级按钮文字必须变近白");
+        assert_eq!(ghost.label_color().to_rgb(), dark::TEXT, "浅色→深色后文字按钮文字必须变近白");
+
+        ThemeMode::set(ThemeMode::Auto);
+    }
+}

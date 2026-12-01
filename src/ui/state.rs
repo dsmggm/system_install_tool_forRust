@@ -20,6 +20,7 @@ pub enum Message {
     /// 第 3 项：安装目标系统分区盘符（→ `_last_install_windows_partition`，
     /// gui.py 2085/2087 行——WIM 流程在安装前记录，供安装成功后的优化阶段
     /// 部署 unattend.xml / 复制工具使用；失败或 GHO 流程为 None）。
+    /// None 会**清空**上次记录，避免 GHO 或失败后沿用旧盘符写错分区。
     InstallComplete(bool, String, Option<String>),
     /// 安装成功、优化结束后的展示（`_show_install_success(warning)`）
     InstallSuccess(Option<String>),

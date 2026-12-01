@@ -37,9 +37,12 @@ pub struct DialogData {
     pub total_mb: i64,
 }
 
-/// 每个动态分区行的控件（← `self.part_rows[i]`）
+/// 每个分区行的控件（← `self.part_rows[i]`）
+///
+/// `row_flex` 是整行的容器，切换分区数量时只 show/hide 它，绝不删除控件。
 #[derive(Clone)]
 struct PartRow {
+    row_flex: Flex,
     size_in: Input,
     unit_choice: Choice,
     fs_choice: Choice,
@@ -48,6 +51,8 @@ struct PartRow {
 
 const FS_ITEMS: [&str; 4] = ["ntfs", "fat32", "exfat", "refs"];
 const UNIT_ITEMS: [&str; 2] = ["MB", "GB"];
+/// 数据分区行上限（Spinner 1–8，与紧凑档布局预留一致）。
+const MAX_ROWS: usize = 8;
 
 /// 前向声明的无参刷新闭包槽（打破 update/rebuild 相互递归）。
 type UpdateFn = Rc<RefCell<Box<dyn FnMut()>>>;
@@ -114,6 +119,15 @@ fn fmt_size(mb: i64) -> String {
     } else {
         format!("{mb}MB")
     }
+}
+
+/// 实际参与计算/显示的分区行数。
+///
+/// 请求值先 clamp 到 `1..=MAX_ROWS`，再按已创建行数兜底，保证后续
+/// `rows[..n]` 切片永不越界（首次创建前、或行控件意外缺失时 n 可为 0）。
+fn visible_count(requested: i32, rows_len: usize) -> usize {
+    let n = requested.clamp(1, MAX_ROWS as i32) as usize;
+    n.min(rows_len)
 }
 
 /// 解析大小输入（值 + 单位）为 MB；无效或 ≤0 返回 None。
@@ -375,6 +389,8 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
     let rows_rc: Rc<RefCell<Vec<PartRow>>> = Rc::new(RefCell::new(Vec::new()));
     let total_cell = Rc::new(Cell::new(total_mb));
     let result_cell: Rc<RefCell<Option<PartitionDialogResult>>> = Rc::new(RefCell::new(None));
+    // 当前可见（参与计算/保存）的分区行数；所有行控件一次建好，仅靠它切换。
+    let active_count: Rc<Cell<usize>> = Rc::new(Cell::new(1));
 
     // 前向声明的闭包槽（打破相互递归）
     let update_rc: UpdateFn = Rc::new(RefCell::new(Box::new(|| {})));
@@ -388,6 +404,7 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
     // ---- update_remain ----
     {
         let rows = rows_rc.clone();
+        let active = active_count.clone();
         let esp_c = esp_c.clone();
         let esp_in = esp_in.clone();
         let esp_u = esp_u.clone();
@@ -404,7 +421,11 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
             };
             let used = esp_mb + if is_gpt { 16 } else { 0 };
 
-            let (calcs, _manual, remain_mb) = calc_rows(&rows.borrow(), total.get(), used);
+            // 只统计「当前可见」的行：隐藏行里可能还留着上一次的输入，
+            // 不能让它们参与剩余空间均分，否则提示/回写会错乱。
+            let count = visible_count(active.get() as i32, rows.borrow().len());
+            let (calcs, _manual, remain_mb) =
+                calc_rows(&rows.borrow()[..count], total.get(), used);
             let overflow = remain_mb < 0;
 
             let auto_idx: Vec<usize> = calcs
@@ -426,7 +447,7 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
 
             {
                 let mut rows = rows.borrow_mut();
-                for (i, row) in rows.iter_mut().enumerate() {
+                for (i, row) in rows.iter_mut().take(count).enumerate() {
                     if calcs[i].invalid {
                         row.hint.set_label_color(rgb(RED.0, RED.1, RED.2));
                         row.hint.set_label("大小无效");
@@ -447,7 +468,7 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
 
             // 全手动仍有剩余：并入最后分区并回写
             if !overflow && auto_count == 0 && remain_mb > 0 {
-                if let Some(last) = rows.borrow_mut().last_mut() {
+                if let Some(last) = rows.borrow_mut()[..count].last_mut() {
                     if let Some(base) = calcs.last().and_then(|c| c.size_mb) {
                         let total_last = base + remain_mb;
                         if total_last >= 1024 {
@@ -480,113 +501,161 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
         });
     }
 
-    // ---- rebuild_part_rows ----
+    // ---- set_part_count：一次性建好 8 行，之后只切换可见行数 ----
+    //
+    // 【闪退根因 / 2026-11-20】旧实现每次改数量都 `container.clear()` 删除全部
+    // 行控件再重建。FLTK 的 `Fl_Spinner` 内嵌输入是
+    // `FL_WHEN_ENTER_KEY | FL_WHEN_RELEASE`（见 FLTK `Fl_Spinner.cxx`）：用户在
+    // Spinner 里输完分区数量、再去点容量输入框时，Spinner **失去焦点会再触发
+    // 一次 callback**。于是这次 `FL_PUSH` 事件派发过程中又跑一遍 rebuild，
+    // `clear()` 把「正在被点击、即将获得焦点」的容量 Input 一起 delete，FLTK
+    // 随后继续用悬垂指针 → 进程崩溃（表现就是闪退）。重建期间 `rows_rc` 里
+    // 还留着已销毁的 Input 句柄，`update` 一旦被触发就是 use-after-free。
+    //
+    // 修法：所有行只在首次调用时创建，后续仅 show/hide，任何回调重入都不会
+    // 销毁控件；附带好处是切换数量时已填的容量不再被清空。
     {
         let rows = rows_rc.clone();
         let mut container = parts_v.clone();
         let update = update_rc.clone();
+        let active = active_count.clone();
         *rebuild_rc.borrow_mut() = Box::new(move |count: i32| {
-            let count = count.clamp(1, 8);
-            container.clear();
-            // FLTK 的分组模型不是栈，而是一个全局单指针 `Fl_Group::current_`：
-            //   - `Fl_Group::begin()` → `current_ = this`
-            //   - `Fl_Group::end()`   → `current_ = current_->parent()`（当前组的父组）
-            //   - `Fl_Group` 构造函数会自动 `begin()`
-            //   - `Fl_Widget` 构造函数在 `current_` 非空时把自己 `add()` 进 `current_`
-            // 本闭包在对话框构建（`win.end()`）之后才执行，此时 `current_` 为 null，
-            // 若不显式 begin()，新建的行控件就成了「孤儿」——不在任何控件树里，
-            // 既不显示也不参与布局（表现为对话框「数据分区」区域整块空白），
-            // 且每次改分区数量都会泄漏一批控件。
-            // 因此这里显式把 `parts_v` 设为当前组，建完再恢复进入闭包前的状态。
-            // 注意：`Group::current()` 在 current 为 null 时会 panic，保存当前组
-            // 必须用 `Group::try_current()`。
-            let saved_current = Group::try_current();
-            container.begin();
-            let mut rows_mut = rows.borrow_mut();
-            rows_mut.clear();
-            for i in 0..count {
-                let mut row_flex = Flex::default().row();
-                // Flex 默认 NoBox：只 set_color 不会绘制任何底色。必须显式给一个
-                // 填充型 frame，行卡片底色才会出现，输入框才有可对比的衬底。
-                row_flex.set_frame(FrameType::FlatBox);
-                row_flex.set_color(theme::rgb(theme::CARD()));
-                let label = theme::form_label(&format!("分区{}", i + 1));
-                row_flex.fixed(&label, 60);
+            let count = count.clamp(1, MAX_ROWS as i32) as usize;
 
-                let mut size_in = Input::default();
-                theme::style_input(&mut size_in);
-                {
-                    let u = update.clone();
-                    size_in.set_callback(move |_| (u.borrow_mut())());
+            // 首次（也是唯一一次）创建全部行控件，之后绝不再 clear()。
+            if rows.borrow().is_empty() {
+                // FLTK 的分组模型不是栈，而是一个全局单指针 `Fl_Group::current_`：
+                // 本闭包在 `win.end()` 之后执行，current 为 null，必须显式
+                // `parts_v.begin()` 才能把新行挂进控件树；建完再恢复进入前的
+                // 状态。注意 current 为 null 时 `Group::current()` 会 panic，
+                // 保存当前组只能用 `Group::try_current()`。
+                let saved_current = Group::try_current();
+                container.begin();
+                let mut rows_mut = rows.borrow_mut();
+                for i in 0..MAX_ROWS {
+                    let mut row_flex = Flex::default().row();
+                    // Flex 默认 NoBox：只 set_color 不会绘制底色，必须给一个
+                    // 填充型 frame，行卡片底色才可见、输入框才有衬底。
+                    row_flex.set_frame(FrameType::FlatBox);
+                    row_flex.set_color(theme::rgb(theme::CARD()));
+                    let label = theme::form_label(&format!("分区{}", i + 1));
+                    row_flex.fixed(&label, 60);
+
+                    let mut size_in = Input::default();
+                    theme::style_input(&mut size_in);
+                    {
+                        let u = update.clone();
+                        size_in.set_callback(move |_| {
+                            if let Ok(mut f) = u.try_borrow_mut() {
+                                f();
+                            }
+                        });
+                    }
+                    row_flex.fixed(&size_in, 70);
+
+                    let mut unit_choice = Choice::default();
+                    for u in UNIT_ITEMS {
+                        unit_choice.add_choice(u);
+                    }
+                    unit_choice.set_value(1);
+                    theme::style_choice(&mut unit_choice);
+                    {
+                        let u = update.clone();
+                        unit_choice.set_callback(move |_| {
+                            if let Ok(mut f) = u.try_borrow_mut() {
+                                f();
+                            }
+                        });
+                    }
+                    row_flex.fixed(&unit_choice, 60);
+
+                    let mut fs_choice = Choice::default();
+                    for f in FS_ITEMS {
+                        fs_choice.add_choice(f);
+                    }
+                    fs_choice.set_value(0);
+                    theme::style_choice(&mut fs_choice);
+                    row_flex.fixed(&fs_choice, 90);
+
+                    let mut hint = Frame::default();
+                    hint.set_align(Align::Left | Align::Inside);
+                    hint.set_label_color(theme::rgb(theme::MUTED));
+                    row_flex.fixed(&hint, 160);
+
+                    row_flex.end();
+                    // 行高固定（正常档 26px、紧凑档 24px），否则 Fl_Flex 会把
+                    // 剩余高度平均分给每一行，输入框会被拉得过高。
+                    container.fixed(&row_flex, row_h);
+                    rows_mut.push(PartRow {
+                        row_flex,
+                        size_in,
+                        unit_choice,
+                        fs_choice,
+                        hint,
+                    });
                 }
-                row_flex.fixed(&size_in, 70);
-
-                let mut unit_choice = Choice::default();
-                for u in UNIT_ITEMS {
-                    unit_choice.add_choice(u);
-                }
-                unit_choice.set_value(1);
-                theme::style_choice(&mut unit_choice);
-                {
-                    let u = update.clone();
-                    unit_choice.set_callback(move |_| (u.borrow_mut())());
-                }
-                row_flex.fixed(&unit_choice, 60);
-
-                let mut fs_choice = Choice::default();
-                for f in FS_ITEMS {
-                    fs_choice.add_choice(f);
-                }
-                fs_choice.set_value(0);
-                theme::style_choice(&mut fs_choice);
-                row_flex.fixed(&fs_choice, 90);
-
-                let mut hint = Frame::default();
-                hint.set_align(Align::Left | Align::Inside);
-                hint.set_label_color(theme::rgb(theme::MUTED));
-                row_flex.fixed(&hint, 160);
-
-                row_flex.end();
-                // 行高固定（正常档 26px，低分辨率紧凑档 24px，最多 8 行），
-                // 否则 Fl_Flex 会把剩余高度平均分给每一行，输入框会被拉得过高。
-                container.fixed(&row_flex, row_h);
-                rows_mut.push(PartRow {
-                    size_in,
-                    unit_choice,
-                    fs_choice,
-                    hint,
-                });
+                drop(rows_mut);
+                container.end();
+                Group::set_current(saved_current.as_ref());
             }
-            drop(rows_mut);
-            container.end();
-            // 恢复进入闭包前的 `current_`（对话框存续期间应为 null）。
-            Group::set_current(saved_current.as_ref());
-            // 重新计算 `parts_v` 的子控件位置：新增的行控件默认位于 (0,0)，
-            // 不触发一次 layout 的话所有行会叠在一起（只有首次显示前的那次
-            // `root.layout()` 才会顺带摆好）。
+
+            // 只改可见性，不 delete 任何控件。
+            let n = visible_count(count as i32, rows.borrow().len());
+            {
+                let mut rows_mut = rows.borrow_mut();
+                for (i, row) in rows_mut.iter_mut().enumerate() {
+                    if i < n {
+                        row.row_flex.show();
+                    } else {
+                        row.row_flex.hide();
+                    }
+                }
+            }
+            active.set(n);
+            // Fl_Flex::layout() 会跳过隐藏子项（连间距都不占），可见行仍按
+            // fixed(row_h) 排列，剩余空间留在列表底部，与原先重建后观感一致。
             container.layout();
-            (update.borrow_mut())();
+            if let Ok(mut f) = update.try_borrow_mut() {
+                f();
+            }
         });
     }
 
     // ---- 分区数量变化 ----
     {
         let rb = rebuild_rc.clone();
+        let active = active_count.clone();
         count_spin.set_callback(move |s| {
-            let n = s.value().round() as i32;
-            s.set_value(n.clamp(1, 8) as f64);
-            (rb.borrow_mut())(n);
+            let n = (s.value().round() as i32).clamp(1, MAX_ROWS as i32);
+            s.set_value(n as f64);
+            // Fl_Spinner 内嵌输入为 FL_WHEN_ENTER_KEY | FL_WHEN_RELEASE：输完数量
+            // 再去点容量框时失去焦点会**再回调一次**。数量没变就直接返回，
+            // 避免在 FL_PUSH 事件链里对分区行做任何增删/重排。
+            if active.get() == n as usize {
+                return;
+            }
+            if let Ok(mut f) = rb.try_borrow_mut() {
+                f(n);
+            }
         });
     }
 
     // ---- ESP 大小 / 单位变化 ----
     {
         let u = update_rc.clone();
-        esp_size_in.set_callback(move |_| (u.borrow_mut())());
+        esp_size_in.set_callback(move |_| {
+            if let Ok(mut f) = u.try_borrow_mut() {
+                f();
+            }
+        });
     }
     {
         let u = update_rc.clone();
-        esp_unit.set_callback(move |_| (u.borrow_mut())());
+        esp_unit.set_callback(move |_| {
+            if let Ok(mut f) = u.try_borrow_mut() {
+                f();
+            }
+        });
     }
 
     // ---- 分区表格式切换（MBR 取消并禁用 ESP）----
@@ -616,7 +685,9 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
                     esp_u2.deactivate();
                 }
             }
-            (u.borrow_mut())();
+            if let Ok(mut f) = u.try_borrow_mut() {
+                f();
+            }
         });
         let apply_rc = Rc::new(RefCell::new(apply));
         {
@@ -643,7 +714,9 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
                 esp_in2.deactivate();
                 esp_u2.deactivate();
             }
-            (u.borrow_mut())();
+            if let Ok(mut f) = u.try_borrow_mut() {
+                f();
+            }
         });
     }
 
@@ -668,9 +741,12 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
         let result = result_cell.clone();
         let mut win_c = win.clone();
         let update = update_rc.clone();
+        let active = active_count.clone();
         let disk_idx = data.disk_idx;
         ok_btn.set_callback(move |_| {
-            (update.borrow_mut())();
+            if let Ok(mut f) = update.try_borrow_mut() {
+                f();
+            }
             let is_gpt = gpt.value();
             let style = if is_gpt { "gpt" } else { "mbr" };
 
@@ -687,7 +763,9 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
             }
 
             let used = esp_mb + if is_gpt { 16 } else { 0 };
-            let rows_snapshot: Vec<PartRow> = rows.borrow().clone();
+            // 只取当前可见的行；隐藏行里的残留输入不参与校验/保存。
+            let count = visible_count(active.get() as i32, rows.borrow().len());
+            let rows_snapshot: Vec<PartRow> = rows.borrow()[..count].to_vec();
             let n = rows_snapshot.len();
             let (calcs, manual, remain) = calc_rows(&rows_snapshot, total.get(), used);
 
@@ -810,4 +888,38 @@ pub fn show(parent: &mut DoubleWindow, data: DialogData) -> Option<PartitionDial
 
     let out = result_cell.borrow().clone();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 分区行数必须落在 1..=8，且不得超过已创建的行数（切片越界会 panic）。
+    #[test]
+    fn visible_count_clamps_and_never_exceeds_rows() {
+        assert_eq!(visible_count(1, MAX_ROWS), 1);
+        assert_eq!(visible_count(8, MAX_ROWS), 8);
+        assert_eq!(visible_count(0, MAX_ROWS), 1, "Spinner 下限应为 1");
+        assert_eq!(visible_count(-3, MAX_ROWS), 1);
+        assert_eq!(visible_count(9, MAX_ROWS), 8, "Spinner 上限应为 8");
+        assert_eq!(visible_count(99, MAX_ROWS), 8);
+        assert_eq!(visible_count(4, 2), 2, "行数不足时不得越界");
+        assert_eq!(visible_count(4, 0), 0, "尚未建行时切片必须为空");
+    }
+
+    #[test]
+    fn parse_size_handles_units_and_invalid_input() {
+        assert_eq!(parse_size("300", "MB"), Some(300));
+        assert_eq!(parse_size(" 1.5 ", "GB"), Some(1536));
+        assert_eq!(parse_size("0", "GB"), None);
+        assert_eq!(parse_size("-5", "MB"), None);
+        assert_eq!(parse_size("", "MB"), None);
+        assert_eq!(parse_size("abc", "MB"), None);
+    }
+
+    #[test]
+    fn fmt_size_switches_unit_at_1024mb() {
+        assert_eq!(fmt_size(1023), "1023MB");
+        assert_eq!(fmt_size(1024), "1.00GB");
+    }
 }

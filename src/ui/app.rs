@@ -25,7 +25,7 @@ use fltk::tree::Tree;
 use fltk::window::DoubleWindow;
 use fltk::{app, dialog};
 
-use crate::app::disk_info::DiskInfo;
+use crate::app::disk_info::{DiskInfo, PartitionInfo};
 use crate::app::diskpart::{self, DataPartSpec};
 use crate::app::install::boot;
 use crate::app::install::iso;
@@ -46,6 +46,13 @@ use super::theme_mode::ThemeMode;
 
 /// 自动刷新间隔（秒），对应 `App.AUTO_REFRESH_INTERVAL`
 const AUTO_REFRESH_INTERVAL: f64 = 5.0;
+
+/// 右下角三个操作按钮的宽度（原 116 / 92 / 140，整体收窄一档）。
+const FOOT_BTN_SAVE_W: i32 = 100;
+const FOOT_BTN_LOAD_W: i32 = 80;
+const FOOT_BTN_INSTALL_W: i32 = 116;
+/// 按钮区上下留白：按钮高度 = 页脚行高 - 2*pad（正常 36 / 紧凑 34）。
+const FOOT_BTN_PAD_Y: i32 = 8;
 
 /// 磁盘树中每个节点的元数据
 ///
@@ -129,6 +136,14 @@ struct AppUi {
     // 日志
     log_group: Flex,
     log_panel: LogPanel,
+    /// 日志文件当前体积（面板标题行右侧，随日志写入刷新）
+    log_size_label: Frame,
+    /// 「导出日志」：把当前 debug.log 另存为用户指定文件
+    log_export_btn: Button,
+    /// 「清空日志」：手动截断当天 debug.log（过期日期归档由程序自动清理）
+    log_clear_btn: Button,
+    /// 「打开目录」：在资源管理器打开 log/ 目录
+    log_dir_btn: Button,
 }
 
 /// 主应用状态（← `App` 实例字段）
@@ -580,9 +595,8 @@ impl App {
         theme::style_check(&mut gho_restart_cb);
         gr_row.fixed(&gho_restart_cb, 140);
         let mut gho_repair_boot_cb = CheckButton::default().with_label("分区还原后修复引导");
-        // 默认勾选：分区还原后 GHO 只保留原 MBR/引导扇区，BCD 通常已失效，
-        // 与 WIM「修复引导」同口径——需要时才修，但默认开启。
-        gho_repair_boot_cb.set(true);
+        // 勾选态/可用态由 sync_gho_repair_boot 按还原模式决定（初始是「硬盘
+        // 还原」→ 不勾选且置灰）；这里不写死默认值，避免与联动逻辑冲突。
         theme::style_check(&mut gho_repair_boot_cb);
         gr_row.fixed(&gho_repair_boot_cb, 168);
         let mut gr_spacer = Frame::default();
@@ -633,13 +647,28 @@ impl App {
         current_scheme_label.set_label_size(SCHEME_LABEL_SIZE);
         current_scheme_label.set_align(Align::Left | Align::Inside | Align::Wrap);
         current_scheme_label.set_label_color(theme::rgb(theme::PRIMARY));
+        // ===== 右下角三个操作按钮：更小、更精致（字体大小保持不变）=====
+        // 【为什么要单独包一层 Flex】Fl_Flex 的水平布局会把每个子控件的
+        // 高度强制拉满整行（Fl_Flex.cxx: hh = h() - margins），fixed()
+        // 只能固定宽度。给这层子 Flex 设上下 margins 后，按钮高度 =
+        // 行高 - 2*8，宽度也各自收窄；「当前方案」路径标签仍在 foot_row
+        // 里占满整行，不受影响，按钮间距沿用本档位的 foot_spacing。
+        let foot_btn_gap = lay.foot_spacing;
+        let mut foot_btns = Flex::default().row();
+        foot_btns.set_margins(0, FOOT_BTN_PAD_Y, 0, FOOT_BTN_PAD_Y);
+        foot_btns.set_spacing(foot_btn_gap);
         let save_scheme_btn = theme::secondary_button("保存当前方案");
-        foot_row.fixed(&save_scheme_btn, 116);
+        foot_btns.fixed(&save_scheme_btn, FOOT_BTN_SAVE_W);
         let load_scheme_btn = theme::secondary_button("加载方案");
-        foot_row.fixed(&load_scheme_btn, 92);
+        foot_btns.fixed(&load_scheme_btn, FOOT_BTN_LOAD_W);
         let mut install_btn = theme::primary_button("开始安装");
         install_btn.deactivate();
-        foot_row.fixed(&install_btn, 140);
+        foot_btns.fixed(&install_btn, FOOT_BTN_INSTALL_W);
+        foot_btns.end();
+        foot_row.fixed(
+            &foot_btns,
+            FOOT_BTN_SAVE_W + FOOT_BTN_LOAD_W + FOOT_BTN_INSTALL_W + 2 * foot_btn_gap,
+        );
         foot_row.end();
         footer.fixed(&foot_row, lay.foot_row_h);
         footer.end();
@@ -651,8 +680,25 @@ impl App {
         log_group.set_color(theme::rgb(theme::GLASS_CARD));
         log_group.set_margins(lay.log_pad_x, lay.log_pad_y, lay.log_pad_x, lay.log_pad_bottom);
         log_group.set_spacing(lay.log_spacing);
+        // 标题行：左「运行日志」，右侧依次是体积标签 + 导出/清空/打开目录。
+        // 三个入口都是手动操作；程序只自动做「按天归档 + 清理 30 天前的归档」。
+        let mut log_head = Flex::default().row();
+        log_head.set_color(theme::rgb(theme::GLASS_CARD));
+        log_head.set_spacing(lay.log_spacing);
         let log_title = theme::title("运行日志");
-        log_group.fixed(&log_title, lay.log_title_h);
+        log_head.fixed(&log_title, 78);
+        let mut log_size_label = theme::label("");
+        log_size_label.set_label_color(theme::rgb(theme::MUTED));
+        log_head.fixed(&log_size_label, 96);
+        let _log_head_spacer = Frame::default();
+        let log_dir_btn = theme::ghost_button("打开目录");
+        log_head.fixed(&log_dir_btn, 82);
+        let log_clear_btn = theme::ghost_button("清空日志");
+        log_head.fixed(&log_clear_btn, 82);
+        let log_export_btn = theme::ghost_button("导出日志");
+        log_head.fixed(&log_export_btn, 82);
+        log_head.end();
+        log_group.fixed(&log_head, lay.log_title_h);
         let log_panel = LogPanel::new(0, 0, 0, 0);
         log_group.end();
         log_group.hide();
@@ -714,6 +760,10 @@ impl App {
             progress,
             log_group,
             log_panel,
+            log_size_label,
+            log_export_btn,
+            log_clear_btn,
+            log_dir_btn,
         };
 
         let mut this = App {
@@ -822,6 +872,10 @@ impl App {
         });
         self.ui.save_scheme_btn.set_callback(|_| App::with(|a| a.save_scheme()));
         self.ui.load_scheme_btn.set_callback(|_| App::with(|a| a.load_scheme("", false)));
+        // 日志管理（三个手动入口；按天归档与过期清理由 logging 模块自动完成）
+        self.ui.log_export_btn.set_callback(|_| App::with(|a| a.on_export_log()));
+        self.ui.log_clear_btn.set_callback(|_| App::with(|a| a.on_clear_log()));
+        self.ui.log_dir_btn.set_callback(|_| App::with(|a| a.on_open_log_dir()));
         self.ui.restore_cb.set_callback(|_| App::with(|a| a.on_toggle_restore()));
         // 安装源
         self.ui.browse_source_btn.set_callback(|_| App::with(|a| a.on_browse_source()));
@@ -1642,6 +1696,10 @@ impl App {
     fn set_gho_mode(&mut self, is_gho: bool) {
         log::info!("切换到 {} 模式", if is_gho { "GHO" } else { "WIM" });
         self.is_gho_mode = is_gho;
+        // GHO 还原不是「安装系统」：镜像相关判定复位。
+        if is_gho {
+            self.is_install_image = false;
+        }
         // 分组高度全部取自当前布局度量（正常/紧凑档），0 表示折叠隐藏。
         // 【注意】这里必须与 `new()` 里创建卡片时的 `fixed()` 值同源，
         // 否则切换模式后卡片会被压扁或留白。
@@ -1677,6 +1735,8 @@ impl App {
             self.ui.options_group.fixed(&self.ui.gho_options_group, 0);
         }
         self.ui.root.layout();
+        // 「修复引导」勾选态/可用态只由还原模式决定（硬盘还原不勾、分区还原勾选）。
+        self.sync_gho_repair_boot();
         self.update_install_button_state();
     }
 
@@ -1688,10 +1748,34 @@ impl App {
             self.ui.gho_disk_group.hide();
             self.ui.gho_part_group.show();
         }
+        // 还原模式一变，「修复引导」的勾选态立即跟着变：
+        // 硬盘还原不勾（且点不了），分区还原自动勾上。
+        self.sync_gho_repair_boot();
         // 【陷阱】内层组 show/hide 后 FLTK Flex 不会自动重排（对比
         // set_gho_mode 末尾显式 root.layout()），不补一次目标行会空白。
         self.ui.gho_group.layout();
         self.refresh_gho_targets();
+    }
+
+    /// 按 GHO 还原模式同步「修复引导」复选框（勾选态 + 可用态）。
+    ///
+    /// - **硬盘还原**：Ghost 整盘覆盖，MBR / 分区表 / ESP / 引导扇区全部来自
+    ///   镜像，不需要也不该在还原后再重建 BCD → 取消勾选并置灰（不可选）。
+    /// - **分区还原**：只写了目标分区，原 BCD 通常已失效 → 自动勾选并激活，
+    ///   执行阶段按 WIM 安装的同一套「识别分区 → 修复引导」逻辑处理。
+    ///
+    /// 切换模式、进入 GHO 模式、加载方案后都会调用，保证勾选态**只由模式
+    /// 决定**（方案文件里的 `gho_repair_boot` 保留兼容，加载时按模式重置）。
+    fn sync_gho_repair_boot(&mut self) {
+        let is_partition = self.ui.gho_mode_part_rb.value();
+        self.ui
+            .gho_repair_boot_cb
+            .set_checked(gho_repair_boot_checked(is_partition));
+        if is_partition {
+            self.ui.gho_repair_boot_cb.activate();
+        } else {
+            self.ui.gho_repair_boot_cb.deactivate();
+        }
     }
 
     fn on_gho_target_selected(&mut self) {
@@ -1870,6 +1954,108 @@ impl App {
         self.ui.root.layout();
     }
 
+    // ==================== 日志管理（手动入口）====================
+
+    /// 刷新日志标题行的体积标签与文件可写状态。
+    ///
+    /// 每次排空日志队列后调用（`drain_log`），开销只是一次 `metadata`。
+    fn refresh_log_size(&mut self) {
+        let bytes = crate::utils::logging::log_file_size();
+        let text = if bytes >= 1024 * 1024 {
+            format!("日志 {:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("日志 {:.0} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("日志 {bytes} B")
+        };
+        self.ui.log_size_label.set_label(&text);
+        if !crate::utils::logging::file_log_ready() {
+            self.ui.log_size_label.set_label("日志不可写");
+            self.ui.log_size_label.set_label_color(theme::rgb(theme::DANGER));
+        } else {
+            self.ui.log_size_label.set_label_color(theme::rgb(theme::MUTED));
+        }
+    }
+
+    /// 「导出日志」：把当前 `debug.log` 复制一份到用户指定的路径。
+    ///
+    /// 只是另存一份，不改原文件、不清空、不产生额外日志文件（除非用户自己
+    /// 指定到别处），便于用户自行留存/清理。
+    fn on_export_log(&mut self) {
+        let src = crate::utils::logging::log_file_path();
+        if src.as_os_str().is_empty() || !src.exists() {
+            msg::alert("当前没有可导出的日志文件");
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let mut dlg = dialog::FileDialog::new(dialog::FileDialogType::BrowseSaveFile);
+        dlg.set_title("导出日志");
+        dlg.set_filter("日志文件\t*.log");
+        dlg.set_preset_file(&format!("debug-{stamp}.log"));
+        dlg.show();
+        let dest = dlg.filename();
+        if dest.as_os_str().is_empty() {
+            return;
+        }
+        let mut dest = dest.to_string_lossy().into_owned();
+        if !dest.to_ascii_lowercase().ends_with(".log") {
+            dest.push_str(".log");
+        }
+        match std::fs::copy(&src, &dest) {
+            Ok(n) => {
+                log::info!("日志已导出: {dest}（{n} 字节）");
+                self.set_status(&format!("已导出日志: {dest}"));
+                msg::info(&format!("日志已导出到:\n{dest}\n\n共 {n} 字节"));
+            }
+            Err(e) => {
+                log::error!("导出日志失败: {e}");
+                msg::alert(&format!("导出日志失败:\n{e}"));
+            }
+        }
+    }
+
+    /// 「清空日志」：手动截断当天 `debug.log`，并同步清空面板显示。
+    ///
+    /// 二次确认，避免误点丢日志；这是用户手动清理当天日志的唯一入口，
+    /// 程序只自动清理超过 30 天的日期归档，不会自动清空当天 `debug.log`。
+    fn on_clear_log(&mut self) {
+        let bytes = crate::utils::logging::log_file_size();
+        let shown = if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{:.0} KB", bytes as f64 / 1024.0)
+        };
+        if !msg::confirm(&format!(
+            "确定清空当前日志（{shown}）吗？\n\n文件内容会被删除且不可恢复，如需留存请先「导出日志」。\n清空后的日志继续写入同一个 debug.log。"
+        )) {
+            return;
+        }
+        match crate::utils::logging::clear_log_file() {
+            Ok(()) => {
+                self.ui.log_panel.clear_display();
+                log::info!("日志已由用户手动清空");
+                self.refresh_log_size();
+            }
+            Err(e) => {
+                log::error!("清空日志失败: {e}");
+                msg::alert(&format!("清空日志失败:\n{e}"));
+            }
+        }
+    }
+
+    /// 「打开目录」：在资源管理器里打开 log/ 目录，便于用户自行查看/清理。
+    fn on_open_log_dir(&mut self) {
+        let dir = crate::utils::logging::log_dir();
+        if dir.as_os_str().is_empty() || !dir.exists() {
+            msg::alert("日志目录不存在");
+            return;
+        }
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+            log::error!("打开日志目录失败: {e}");
+            msg::alert(&format!("打开日志目录失败:\n{e}"));
+        }
+    }
+
     // ==================== 选项回调 ====================
 
     fn on_toggle_restore(&mut self) {
@@ -1911,8 +2097,9 @@ impl App {
         let enabled = self.ui.copy_tools_cb.is_checked();
         log::info!("复制调试工具: {}", if enabled { "开启" } else { "关闭" });
         self.cfg.copy_tools = enabled;
-        // 工具复制到 <分区>\Windows\panther\TestTools 后，要靠 unattend.xml 的
-        // FirstLogon 脚本搬到桌面；不部署应答文件就只是躺在 panther 里。
+        // 2.1.0 起工具直接复制到目标系统的公共桌面（Users\Public\Desktop\TestTools），
+        // 不再经 panther 中转、也不依赖 FirstLogon 搬运；但按既定交互约定，
+        // 勾选时仍联动补勾「自动部署与系统优化」。
         if enabled {
             self.ensure_deploy_enabled("复制调试工具到桌面");
         }
@@ -1945,16 +2132,16 @@ impl App {
         let _ = self.cfg.save(None);
     }
 
-    /// 勾选依赖 unattend.xml 的选项时，自动补勾「自动部署与系统优化」。
+    /// 勾选联动选项时，自动补勾「自动部署与系统优化」。
     ///
-    /// 关闭防火墙、复制调试工具到桌面、进系统后执行脚本三者的落地全靠
-    /// 应答文件（占位符替换 / FirstLogon 脚本），少了部署就等于没勾。
-    /// 已勾选时不动，避免把用户主动取消的意图反复覆盖。
+    /// 关闭防火墙、进系统后执行脚本依赖应答文件（占位符替换 / FirstLogon）；
+    /// 复制调试工具 2.1.0 起已直接落到公共桌面、不再依赖应答文件，但按既定
+    /// 交互约定仍保留三项联动。已勾选时不动，避免覆盖用户主动取消的意图。
     fn ensure_deploy_enabled(&mut self, reason: &str) {
         if self.ui.deploy_cb.is_checked() {
             return;
         }
-        log::info!("{reason}依赖 unattend.xml，自动勾选「自动部署与系统优化」");
+        log::info!("{reason}：按联动约定自动勾选「自动部署与系统优化」");
         self.ui.deploy_cb.set_checked(true);
         self.cfg.deploy_unattend = true;
     }
@@ -2145,21 +2332,18 @@ impl App {
                         0,
                     ));
                     app::awake();
-                    let is_first = idx == 0;
                     let specs: Vec<DataPartSpec> = pending
                         .data_parts
                         .iter()
                         .map(|d| DataPartSpec::new(d.size_mb, &d.fs))
                         .collect();
-                    let mut assigned = diskpart::AssignedLetters::default();
+                    // 规划分区一律裸 assign，不返回也不记录任何盘符字母。
                     let (ok, output) = diskpart::one_click_partition(
                         pending.disk_physical as u32,
                         &pending.style,
                         pending.esp_enabled,
                         pending.esp_size_mb,
                         Some(&specs),
-                        is_first,
-                        &mut assigned,
                     );
                     if !ok {
                         let err = format!("磁盘{} 分区失败:\n{output}", pending.disk_physical);
@@ -2168,40 +2352,28 @@ impl App {
                         app::awake();
                         return;
                     }
-                    if is_first {
-                        if let Some(c) = assigned.esp {
-                            boot_letter = format!("{c}:");
-                        }
-                        if let Some(c) = assigned.data.first() {
-                            windows_letter = format!("{c}:");
-                            if assigned.esp.is_none() {
-                                boot_letter = windows_letter.clone();
-                            }
-                        }
-                    }
                 }
                 tx.send(Message::Progress("正在读取分区信息...".to_string(), 5));
                 app::awake();
+                // 非固定盘符：字母由 diskpart 自动分配，这里按分区重新严格识别，
+                // 而不是沿用任何「预先算好」的字母。GPT 找不到 ESP 会明确中止，
+                // 绝不退化成把系统分区当引导分区（那会让 UEFI 装完无法启动）。
+                let first = &filtered_pending[0];
+                let need_esp = first.style.eq_ignore_ascii_case("gpt") && first.esp_enabled;
+                let (b, w) = match wait_for_partition_letters(first.disk_physical as u32, need_esp)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        log::error!("{err}");
+                        tx.send(Message::InstallComplete(false, err, None));
+                        app::awake();
+                        return;
+                    }
+                };
+                boot_letter = b;
+                windows_letter = w;
+                // 刷新磁盘树（与盘符解析无关，单独枚举一次即可）
                 let new_info = crate::app::disk_info::enumerate();
-                if boot_letter.is_empty() || windows_letter.is_empty() {
-                    let phys = filtered_pending[0].disk_physical;
-                    let (b, w) = find_letters_for_disk(&new_info, phys);
-                    if boot_letter.is_empty() {
-                        boot_letter = b;
-                    }
-                    if windows_letter.is_empty() {
-                        windows_letter = w;
-                    }
-                }
-                if boot_letter.is_empty() || windows_letter.is_empty() {
-                    tx.send(Message::InstallComplete(
-                        false,
-                        "分区后未找到有效的引导/系统分区，请手动选择后重试".to_string(),
-                        None,
-                    ));
-                    app::awake();
-                    return;
-                }
                 tx.send(Message::PostPartitionRefresh(new_info));
                 app::awake();
             }
@@ -2320,13 +2492,17 @@ impl App {
         // show_install_success 重启控制（勾选"还原后自动重启"→30 秒倒计时
         // 对话框，可取消；未勾选→询问是否立即重启）。
         let auto_restart = self.ui.gho_restart_cb.is_checked();
+        // 「修复引导」由还原模式联动（硬盘还原不勾、分区还原勾选）。
+        // 这里先取好快照，确认框与后台线程共用同一个值。
+        let gho_repair_boot = self.ui.gho_repair_boot_cb.is_checked();
         let mode_text = if restore_mode == "disk" {
             "硬盘还原"
         } else {
             "分区还原"
         };
         let confirm_msg = format!(
-            "即将执行 GHO 镜像还原\n\n镜像: {gho_path}\n模式: {mode_text}\nGhost: {ghost_exe}\n还原后自动重启: {}\n\n警告：继续操作将清空目标分区的全部数据！\n\n确定要继续吗？",
+            "即将执行 GHO 镜像还原\n\n镜像: {gho_path}\n模式: {mode_text}\nGhost: {ghost_exe}\n修复引导: {}\n还原后自动重启: {}\n\n警告：继续操作将清空目标分区的全部数据！\n\n确定要继续吗？",
+            if gho_repair_boot { "是" } else { "否" },
             if auto_restart { "是" } else { "否" }
         );
         // 自动还原链路（on_install_system(skip_confirm=true) 分发过来）不弹确认框
@@ -2349,9 +2525,8 @@ impl App {
 
         let tx = super::tx();
         let cancel = self.install_cancelled.clone();
-        // 复选框状态先取出来：闭包要跨线程，不能搬走整个 App（含 FLTK 的
-        // `*mut ()` 控件指针，非 Send）。
-        let gho_repair_boot = self.ui.gho_repair_boot_cb.is_checked();
+        // 复选框状态已在确认框前取好快照：闭包要跨线程，不能搬走整个 App
+        // （含 FLTK 的 `*mut ()` 控件指针，非 Send）。
         std::thread::spawn(move || {
             let resolved_ghost = expand_vars(&ghost_exe).trim_matches('"').to_string();
             // 【预览联动】目标是预览条目：先执行规划分区（同 WIM 阶段1），
@@ -2368,15 +2543,12 @@ impl App {
                     .iter()
                     .map(|d| DataPartSpec::new(d.size_mb, &d.fs))
                     .collect();
-                let mut assigned = diskpart::AssignedLetters::default();
                 let (ok, out) = diskpart::one_click_partition(
                     pending.disk_physical as u32,
                     &pending.style,
                     pending.esp_enabled,
                     pending.esp_size_mb,
                     Some(&specs),
-                    true,
-                    &mut assigned,
                 );
                 if !ok {
                     let err = format!("磁盘{} 分区失败:\n{out}", pending.disk_physical);
@@ -2429,38 +2601,23 @@ impl App {
                         log::debug!("Ghost 输出: {}", output.trim_end());
                     }
                     log::info!("GHO 还原成功");
-                    // 【修复引导】分区还原后重建 BCD（← gui.py:2347-2390）。
-                    // GHO 本身保留原 MBR/引导扇区，只需 bcdboot。
-                    // 由「分区还原后修复引导」复选框控制（默认不勾选）。
+                    // 【修复引导】只对「分区还原」生效：硬盘还原整盘覆盖，
+                    // MBR/分区表/ESP/引导扇区随镜像一起还原，不勾也不修。
+                    // 逻辑与 WIM 安装一致：先识别目标盘的引导/系统分区，
+                    // 再跑 bootsect + bcdboot（见 repair_boot_like_install）。
                     if restore_mode == "partition" && gho_repair_boot {
-                        tx.send(Message::Progress("正在修复系统引导...".to_string(), 50));
+                        tx.send(Message::Progress(
+                            "正在识别分区并修复系统引导...".to_string(),
+                            50,
+                        ));
                         app::awake();
-                        let new_info = crate::app::disk_info::enumerate();
-                        let mut esp_letter = String::new();
-                        let mut windows_letter = String::new();
-                        for (_idx, info) in &new_info {
-                            if info.physical_disk != ghost_disk_index {
-                                continue;
-                            }
-                            for (_pk, part) in &info.partitions {
-                                let ptype = part.ptype.to_uppercase();
-                                let fmt = part.format.to_uppercase();
-                                if esp_letter.is_empty() && ptype == "ESP" && !part.letter.is_empty() {
-                                    esp_letter = part.letter.to_uppercase();
-                                }
-                                if windows_letter.is_empty()
-                                    && fmt == "NTFS"
-                                    && !part.letter.is_empty()
-                                    && ptype != "ESP"
-                                {
-                                    windows_letter = part.letter.to_uppercase();
-                                }
-                            }
-                            break;
-                        }
                         let (boot_ok, boot_out) =
-                            boot::repair_boot_from_letters(&esp_letter, &windows_letter);
-                        if !boot_ok {
+                            repair_boot_like_install(ghost_disk_index, ghost_partition_index);
+                        if boot_ok {
+                            log::info!("GHO 分区还原后引导修复完成: {boot_out}");
+                        } else {
+                            // 与安装流程同口径：引导修复失败只告警，不推翻
+                            // 「镜像已还原成功」的结论。
                             log::warn!("GHO 引导修复失败: {boot_out}");
                         }
                     }
@@ -2532,8 +2689,12 @@ impl App {
             self.clear_disk_preview();
             self.refresh_disk_info(false);
         }
+        // GHO 还原不是「安装系统」流程：不部署应答文件、不复制工具
+        // （GHO 完成时 last_install_windows_letter 也是 None）。这里显式
+        // 加一道模式守卫，防止将来 GHO 也记录盘符时误触发优化阶段。
         let pending_optimize = ok
             && !was_cancelled
+            && !self.is_gho_mode
             && (self.ui.deploy_cb.is_checked()
                 || self.ui.copy_tools_cb.is_checked()
                 || self.ui.run_after_cb.is_checked())
@@ -2571,9 +2732,9 @@ impl App {
         let copy_tools_enabled = self.ui.copy_tools_cb.is_checked();
         let run_after_enabled = self.ui.run_after_cb.is_checked();
         let disable_firewall = self.ui.firewall_cb.is_checked();
-        // 关闭防火墙 / 复制调试工具 / 进系统后执行脚本三者的落地都依赖
-        // unattend.xml（占位符替换 + FirstLogon 搬运脚本），任一勾选都必须部署。
-        // UI 里勾选时会自动补勾「自动部署」，这里的 OR 是旧方案文件/手改配置的兜底。
+        // 关闭防火墙 / 进系统后执行脚本依赖 unattend.xml 的占位符替换；
+        // 复制调试工具 2.1.0 起直接落公共桌面、不再依赖应答文件。
+        // 仍把 copy_tools 计入 OR 是旧方案 / 手改配置的兜底（UI 联动也会补勾）。
         let deploy_needed =
             deploy_enabled || run_after_enabled || disable_firewall || copy_tools_enabled;
         let run_after_script = self.cfg.run_after.clone();
@@ -2620,6 +2781,7 @@ impl App {
                     warning = Some(output_opt);
                 }
             }
+
             tx.send(Message::InstallSuccess(warning));
             app::awake();
         });
@@ -3038,15 +3200,22 @@ impl App {
         }
         if inst.image_type.eq_ignore_ascii_case("gho") {
             self.set_gho_mode(true);
+            // RadioRoundButton 不在同一个 RadioGroup 里，程序化 set(true)
+            // 不会自动取消另一个 —— 必须显式互斥，否则加载分区还原方案后
+            // 「硬盘还原」和「分区还原」会同时显示为选中。
             if inst.gho_mode == "partition" || inst.gho_mode == "pload" {
+                self.ui.gho_mode_disk_rb.set(false);
                 self.ui.gho_mode_part_rb.set(true);
             } else {
+                self.ui.gho_mode_part_rb.set(false);
                 self.ui.gho_mode_disk_rb.set(true);
             }
             self.ui.ghost_path_in.set_value(&inst.ghost_path);
             self.scheme_gho_disk = Some(inst.gho_disk_index.clone());
             self.scheme_gho_partition = Some(inst.gho_partition_index.clone());
-            self.refresh_gho_targets();
+            // 走与用户手动切换完全相同的路径：同步目标行显隐（目标硬盘 /
+            // 目标分区）、目标候选与「修复引导」勾选态。
+            self.on_gho_mode_changed();
         } else {
             self.set_gho_mode(false);
             self.scheme_gho_disk = None;
@@ -3063,20 +3232,20 @@ impl App {
         self.ui.firewall_cb.set_checked(inst.disable_firewall);
         self.ui.run_after_cb.set_checked(inst.run_after);
         // 旧方案可能只勾了防火墙 / 复制调试工具 / 进系统后执行，却没勾自动部署：
-        // 这三项离开 unattend.xml 就不生效，加载时补齐勾选，保持界面与语义一致。
+        // 按既定联动约定加载时补齐勾选（2.1.0 起复制工具本身已不依赖应答文件）。
         let deploy_required =
             inst.disable_firewall || inst.copy_tools || inst.run_after;
         if deploy_required && !inst.deploy_unattend {
-            log::info!("方案依赖应答文件，自动补勾「自动部署与系统优化」");
+            log::info!("方案含联动选项，自动补勾「自动部署与系统优化」");
             self.ui.deploy_cb.set_checked(true);
         }
         self.ui.admin_user_in.set_value(&inst.admin_username);
         self.ui
             .restart_cb
             .set_checked(inst.restart_after_install);
-        // GHO 分区还原后修复引导：默认勾选（与 UI 初始态、InstallSettings 缺省一致）。
-        // 旧方案文件没有此字段时按默认 true 处理。
-        self.ui.gho_repair_boot_cb.set_checked(inst.gho_repair_boot);
+        // GHO「修复引导」勾选态一律由还原模式决定（硬盘还原不勾、分区还原
+        // 勾选）；方案文件里的 gho_repair_boot 仅保留格式兼容，加载时不再恢复。
+        self.sync_gho_repair_boot();
         // 同步到 config.ini
         self.cfg.copy_tools = inst.copy_tools;
         self.cfg.deploy_unattend = inst.deploy_unattend || deploy_required;
@@ -3099,9 +3268,11 @@ impl App {
 
     // ==================== 消息处理（主循环）====================
 
-    /// 把后台线程经日志 sink 推入面板队列的日志行刷到 TextDisplay。
+    /// 把后台线程经日志 sink 推入面板队列的日志行刷到 TextDisplay，
+    /// 并同步刷新标题行的日志体积（当天文件会持续增长，让用户随时看到当前大小）。
     pub fn drain_log(&mut self) {
         self.ui.log_panel.drain();
+        self.refresh_log_size();
     }
 
     pub fn handle_message(&mut self, msg: Message) {
@@ -3114,11 +3285,11 @@ impl App {
                 self.ui.progress.set_value(progress as f64);
             }
             Message::InstallComplete(ok, output, windows_letter) => {
-                // 记录本次安装的系统分区盘符（← `_last_install_windows_partition`，
-                // Python 在 install_worker 两个分支中都会赋值，gui.py 2085/2087）
-                if let Some(l) = windows_letter {
-                    self.last_install_windows_letter = Some(l);
-                }
+                // 记录**本次**安装的系统分区盘符（← `_last_install_windows_partition`，
+                // Python 在 install_worker 两个分支中都会赋值，gui.py 2085/2087）。
+                // GHO 流程 / 失败时传 None，这里直接覆盖清空：避免沿用上一次
+                // WIM 安装的旧盘符，把应答文件写到错误的分区上。
+                self.last_install_windows_letter = windows_letter;
                 self.on_install_complete(ok, output);
             }
             Message::InstallSuccess(warning) => {
@@ -3254,48 +3425,437 @@ fn parse_leading_disk_part(text: &str) -> Option<(u32, u32)> {
     Some((disk, part))
 }
 
-/// 从磁盘信息中确定引导/系统分区盘符（← `_find_letters_for_disk`）
-fn find_letters_for_disk(disks: &[(u32, DiskInfo)], phys: i64) -> (String, String) {
-    let mut boot = String::new();
-    let mut system = String::new();
-    for (_, info) in disks {
-        if info.physical_disk as i64 != phys {
-            continue;
+/// 分区后盘符解析结果。
+#[derive(Debug, PartialEq)]
+enum LetterResolution {
+    /// 成功：`boot` / `windows` 均为 `"X:"` 形式
+    Resolved { boot: String, windows: String },
+    /// ESP 存在但没有盘符，需要为该分区补分配后重新枚举
+    NeedEspLetter { part_number: u32 },
+    /// 系统分区（第一个数据分区）没有盘符，需要补分配
+    NeedSystemLetter { part_number: u32 },
+    /// 还没枚举到目标盘 / 分区（PE 下新卷可能延迟可见）
+    NotReady,
+    /// 目标盘结构与方案不符（例如 GPT 方案却找不到 ESP）
+    Invalid(String),
+}
+
+/// 元数据/保留分区的尺寸上限（1 GiB）。MSR 通常 16MB、ESP 100~300MB、
+/// Windows 恢复分区数百 MB，都远小于此；真正要装系统的数据分区不会这么小。
+const RESERVED_PARTITION_MAX_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// 分区是否已挂载成「卷」：有盘符，或能读到文件系统。
+/// 注意 `format` 来自 `volume_info`，只有拿到盘符时才会非空，因此二者
+/// 基本同步；MSR / 未格式化保留分区两者皆空。
+fn partition_has_volume(p: &PartitionInfo) -> bool {
+    !p.letter.trim().is_empty() || !p.format.trim().is_empty()
+}
+
+/// 判断是否为「无卷的元数据 / 保留分区」（MSR、恢复、OEM、未识别类型等）。
+///
+/// 这类分区**没有卷**：diskpart 对它 `assign` 必然报
+/// 「没有指定卷。请选择一个卷，再试一次。」，也绝不能作为系统分区。
+/// 判定**不依赖 `ptype` 字符串是否准确** —— GUID 常量异常、IOCTL 结果
+/// 不全都可能把 MSR 标成 `Unknown` / 空，此时仍可用「无卷 + 小尺寸」兜底
+/// 识别。ESP 不在此列：它由 `esp_idx` 单独识别，且需要能被补分配盘符。
+fn is_reserved_partition(p: &PartitionInfo) -> bool {
+    let t = p.ptype.trim();
+    // 明确的类型名（GUID 已正确识别）：无条件视为元数据分区。
+    // ESP 不在此列 —— 它由 `esp_idx` 单独识别，且需要能被补分配盘符。
+    let explicit = t.eq_ignore_ascii_case("MSR")
+        || t.eq_ignore_ascii_case("Recovery")
+        || t.eq_ignore_ascii_case("OEM")
+        || t.eq_ignore_ascii_case("BIOS Boot")
+        || t.eq_ignore_ascii_case("GPT Protective")
+        || t.eq_ignore_ascii_case("LDM Metadata")
+        || t.eq_ignore_ascii_case("LDM Data");
+    if explicit {
+        return true;
+    }
+    // 有卷（有盘符或已识别文件系统）→ 一定是真实数据卷，绝不剔除。
+    if partition_has_volume(p) {
+        return false;
+    }
+    // 类型没认出来（Unknown / 空）且没有卷：只有「很小」时才按保留分区
+    // 处理，避免把 GUID 未识别但容量很大的数据分区误剔除。
+    let type_unclear = t.is_empty() || t.eq_ignore_ascii_case("Unknown");
+    let small = p.size_bytes > 0 && p.size_bytes <= RESERVED_PARTITION_MAX_BYTES;
+    type_unclear && small
+}
+
+/// 按 diskpart 分区号在枚举结果里找分区（供补分配前的无卷校验）。
+fn find_partition_by_number<'a>(
+    disks: &'a [(u32, DiskInfo)],
+    phys: i64,
+    number: u32,
+) -> Option<&'a PartitionInfo> {
+    let (_, info) = disks
+        .iter()
+        .find(|(_, d)| d.physical_disk as i64 == phys)?;
+    info.partitions
+        .iter()
+        .map(|(_, p)| p)
+        .find(|p| p.number == number)
+}
+
+/// 打印分区后目标盘的完整快照，便于现场排查「盘符没识别到」类问题。
+/// 每次安装只打一次（第一次枚举），避免轮询刷屏。
+fn log_partition_snapshot(disks: &[(u32, DiskInfo)], phys: i64) {
+    let Some((_, info)) = disks
+        .iter()
+        .find(|(_, d)| d.physical_disk as i64 == phys)
+    else {
+        log::warn!("分区后快照：尚未枚举到磁盘 {phys}");
+        return;
+    };
+    let mut parts: Vec<_> = info.partitions.iter().map(|(_, p)| p).collect();
+    parts.sort_by_key(|p| p.number);
+    let lines: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            format!(
+                "  #{} type={} size={} fs={} letter={}",
+                p.number,
+                if p.ptype.is_empty() { "?" } else { &p.ptype },
+                if p.size.is_empty() { "?" } else { &p.size },
+                if p.format.is_empty() { "-" } else { &p.format },
+                if p.letter.is_empty() { "-" } else { &p.letter },
+            )
+        })
+        .collect();
+    log::info!(
+        "分区后磁盘 {phys} 分区快照（{} 个分区）:\n{}",
+        parts.len(),
+        lines.join("\n")
+    );
+}
+
+/// 严格解析反复失败后的**保守兜底**：只看确实挂载了盘符的真实卷。
+///
+/// 绝不降低引导安全底线：`need_esp` 时若找不到明确的 FAT32/ESP 卷就返回
+/// None（宁可中止，也不把系统分区当引导分区）。MBR / 无 ESP 方案里引导与
+/// 系统本就在同一 active 主分区，直接返回同一个盘符。
+fn fallback_letters(
+    disks: &[(u32, DiskInfo)],
+    phys: i64,
+    need_esp: bool,
+) -> Option<(String, String)> {
+    let (_, info) = disks
+        .iter()
+        .find(|(_, d)| d.physical_disk as i64 == phys)?;
+    let mut parts: Vec<_> = info.partitions.iter().map(|(_, p)| p).collect();
+    parts.sort_by_key(|p| p.number);
+    let mounted: Vec<_> = parts
+        .iter()
+        .filter(|p| !p.letter.trim().is_empty())
+        .collect();
+    if mounted.is_empty() {
+        return None;
+    }
+    let is_esp = |p: &PartitionInfo| {
+        p.ptype.eq_ignore_ascii_case("ESP") || p.format.eq_ignore_ascii_case("FAT32")
+    };
+    let drive = |p: &PartitionInfo| format!("{}:", p.letter.trim().to_ascii_uppercase());
+    if need_esp {
+        let esp = mounted.iter().find(|p| is_esp(p))?;
+        let win = mounted
+            .iter()
+            .find(|p| !is_esp(p) && !is_reserved_partition(p))?;
+        if esp.number == win.number {
+            return None;
         }
-        let mut keys: Vec<&String> = info.partitions.iter().map(|(k, _)| k).collect();
-        keys.sort();
-        for k in &keys {
-            let part = info.partitions.iter().find(|(pk, _)| pk == *k).map(|(_, p)| p);
-            if let Some(p) = part {
-                if boot.is_empty() && p.ptype == "ESP" && !p.letter.is_empty() {
-                    boot = format!("{}:", p.letter.to_uppercase());
-                }
-                if system.is_empty()
-                    && p.format.eq_ignore_ascii_case("NTFS")
-                    && !p.letter.is_empty()
-                    && p.ptype != "ESP"
-                {
-                    system = format!("{}:", p.letter.to_uppercase());
-                }
+        Some((drive(esp), drive(win)))
+    } else {
+        let win = mounted
+            .iter()
+            .find(|p| !is_reserved_partition(p))?;
+        let l = drive(win);
+        Some((l.clone(), l))
+    }
+}
+
+/// 从分区完成后的磁盘枚举结果里，严格解析引导 / 系统分区盘符。
+///
+/// 非固定盘符后，这里的取值就是后续 `install_system` / `bcdboot` 唯一的
+/// 盘符来源，必须比旧的 `find_letters_for_disk` 更严：
+/// - 按 diskpart 分区号 `number` **数字升序**，不再按 `phys:idx` 字符串排序
+///   （否则 `1:10` 会排在 `1:2` 前面）；
+/// - 系统分区取「跳过 ESP / MSR 等元数据分区后的第一个数据分区」，
+///   **不要求当前是 NTFS** —— 安装阶段本来就会把它格式化成 NTFS，旧逻辑只认 NTFS 会选错分区；
+/// - 元数据分区用 `is_reserved_partition` 识别，不单看 `ptype` 字符串，
+///   避免 GUID 常量异常把 MSR 标成 `Unknown` 后误选成系统分区；
+/// - 只有 `need_esp`（GPT + 用户勾了 ESP）时才把 FAT32 兜底认作 ESP，
+///   MBR 下绝不把任意 FAT32 数据分区当引导分区；
+/// - GPT 拿不到 ESP 盘符时**绝不退化**成「系统分区当引导分区」，而是要求
+///   补分配，避免 `bcdboot /s` 把引导写到 NTFS 上导致 UEFI 装完无法启动。
+fn resolve_partition_letters(
+    disks: &[(u32, DiskInfo)],
+    phys: i64,
+    need_esp: bool,
+) -> LetterResolution {
+    let Some((_, info)) = disks.iter().find(|(_, d)| d.physical_disk as i64 == phys) else {
+        return LetterResolution::NotReady;
+    };
+    if info.partitions.is_empty() {
+        return LetterResolution::NotReady;
+    }
+
+    let mut parts: Vec<_> = info.partitions.iter().map(|(_, p)| p).collect();
+    parts.sort_by_key(|p| p.number);
+
+    // ESP：优先按分区类型；仅在明确需要 ESP 时才用「最小分区号的 FAT32」
+    // 兜底（ESP 总是第一个创建的分区）。MBR 下不走这条，避免误认数据分区。
+    let esp_idx = parts
+        .iter()
+        .position(|p| p.ptype.eq_ignore_ascii_case("ESP"))
+        .or_else(|| {
+            if need_esp {
+                parts.iter().position(|p| p.format.eq_ignore_ascii_case("FAT32"))
+            } else {
+                None
             }
+        });
+
+    // 系统分区：跳过 ESP 与所有元数据/保留分区，取分区号最小的数据分区。
+    // 用 `is_reserved_partition` 而非只比对 `ptype == "MSR"`，避免 GUID 常量
+    // 异常把 MSR 标成 Unknown 后误选成系统分区（本次现场事故的直接原因）。
+    let system_idx = parts.iter().enumerate().find_map(|(i, p)| {
+        let is_esp = Some(i) == esp_idx || p.ptype.eq_ignore_ascii_case("ESP");
+        (!is_esp && !is_reserved_partition(p)).then_some(i)
+    });
+
+    if need_esp {
+        let Some(ei) = esp_idx else {
+            return LetterResolution::Invalid("GPT 方案未找到 ESP 分区".to_string());
+        };
+        let Some(si) = system_idx else {
+            return LetterResolution::NotReady;
+        };
+        let esp = parts[ei];
+        let sys = parts[si];
+        if esp.letter.is_empty() {
+            return LetterResolution::NeedEspLetter { part_number: esp.number };
         }
-        if boot.is_empty() {
-            for k in &keys {
-                let part = info.partitions.iter().find(|(pk, _)| pk == *k).map(|(_, p)| p);
-                if let Some(p) = part {
-                    if p.format.eq_ignore_ascii_case("FAT32") && !p.letter.is_empty() {
-                        boot = format!("{}:", p.letter.to_uppercase());
-                        break;
+        if sys.letter.is_empty() {
+            return LetterResolution::NeedSystemLetter { part_number: sys.number };
+        }
+        let boot = format!("{}:", esp.letter.to_ascii_uppercase());
+        let windows = format!("{}:", sys.letter.to_ascii_uppercase());
+        if boot == windows {
+            return LetterResolution::Invalid("ESP 与系统分区盘符相同，分区识别异常".to_string());
+        }
+        LetterResolution::Resolved { boot, windows }
+    } else {
+        let Some(si) = system_idx else {
+            return LetterResolution::NotReady;
+        };
+        let sys = parts[si];
+        if sys.letter.is_empty() {
+            return LetterResolution::NeedSystemLetter { part_number: sys.number };
+        }
+        // MBR / 无 ESP：引导与系统在同一个 active 主分区，这是正确的。
+        let l = format!("{}:", sys.letter.to_ascii_uppercase());
+        LetterResolution::Resolved { boot: l.clone(), windows: l }
+    }
+}
+
+/// 分区完成后等待并解析盘符（带轮询重试与主动补分配）。
+///
+/// 裸 `assign` 的字母由 diskpart 在执行那一刻分配，PE 下新卷盘符可能延迟
+/// 可见，因此轮询枚举；ESP / 系统分区缺盘符时主动用裸 `assign` 补一次。
+///
+/// **绝不补分配「无卷的元数据分区」**（MSR 等）：这类分区没有卷，diskpart
+/// 会报「没有指定卷。请选择一个卷，再试一次。」，反复重试只是刷屏且必然
+/// 失败。识别见 `is_reserved_partition`。
+///
+/// 轮询耗尽后先走一次保守兜底（只看确实挂载的卷，`need_esp` 时找不到明确
+/// ESP 卷就放弃），仍失败才返回明确错误 —— 分区已完成时不因识别抖动就
+/// 白丢一次安装，但也绝不把系统分区当引导分区。
+fn wait_for_partition_letters(phys: u32, need_esp: bool) -> Result<(String, String), String> {
+    const MAX_ATTEMPTS: usize = 10;
+    const RETRY_MS: u64 = 200;
+    let mut last_reason = "尚未枚举到目标盘分区".to_string();
+    let mut fixed: Vec<u32> = Vec::new();
+    let mut snapshot_logged = false;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(RETRY_MS));
+        }
+        let info = crate::app::disk_info::enumerate();
+        if !snapshot_logged {
+            log_partition_snapshot(&info, phys as i64);
+            snapshot_logged = true;
+        }
+        match resolve_partition_letters(&info, phys as i64, need_esp) {
+            LetterResolution::Resolved { boot, windows } => {
+                log::info!(
+                    "分区后盘符解析成功: 引导={boot}, 系统={windows}（第 {} 次枚举）",
+                    attempt + 1
+                );
+                return Ok((boot, windows));
+            }
+            LetterResolution::NeedEspLetter { part_number }
+            | LetterResolution::NeedSystemLetter { part_number } => {
+                last_reason = format!("分区 {part_number} 无盘符");
+                // 双保险：即便解析层已过滤，补分配前再确认目标不是无卷保留分区。
+                // 命中说明分区类型/盘符尚未收敛，跳过 assign 等下一轮重新枚举，
+                // 避免对 MSR 反复发 assign 刷「没有指定卷」。
+                if find_partition_by_number(&info, phys as i64, part_number)
+                    .map(is_reserved_partition)
+                    .unwrap_or(false)
+                {
+                    last_reason = format!("分区 {part_number} 为无卷保留分区（识别未收敛）");
+                    log::warn!("{last_reason}，跳过补分配，等待重新枚举");
+                    continue;
+                }
+                if !fixed.contains(&part_number) {
+                    fixed.push(part_number);
+                    log::info!("{last_reason}，自动为该分区补分配盘符...");
+                    let (ok, output) = diskpart::assign_drive_letter(phys, part_number, None);
+                    if !ok {
+                        let tail = output
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim();
+                        log::warn!("分区 {part_number} 补分配盘符未成功: {tail}");
                     }
                 }
             }
+            LetterResolution::NotReady => {
+                last_reason = "尚未枚举到目标盘分区".to_string();
+            }
+            LetterResolution::Invalid(msg) => {
+                last_reason = msg;
+            }
         }
-        if boot.is_empty() && !system.is_empty() {
-            boot = system.clone();
-        }
-        break;
     }
-    (boot, system)
+
+    // 严格解析未收敛：做一次保守兜底，尽量让已完成的分区继续走安装流程。
+    let info = crate::app::disk_info::enumerate();
+    if let Some((boot, windows)) = fallback_letters(&info, phys as i64, need_esp) {
+        log::warn!(
+            "严格解析未收敛（{last_reason}），改用已挂载卷兜底识别: 引导={boot}, 系统={windows}"
+        );
+        return Ok((boot, windows));
+    }
+    Err(format!(
+        "分区后未找到可靠的引导/系统分区（{last_reason}）。\
+         为避免把引导写到错误位置，已中止安装；请检查分区结果后重试"
+    ))
+}
+
+// ===== 模式判定 / GHO 分区还原引导修复（纯逻辑 + 安装同款编排）=====
+
+/// GHO 还原模式 → 「修复引导」勾选态。
+///
+/// 硬盘还原：整盘被镜像覆盖（含 MBR / 分区表 / ESP / 引导扇区），不修；
+/// 分区还原：只写了目标分区，原 BCD 通常失效，必须重建 → 勾选。
+fn gho_repair_boot_checked(is_partition_mode: bool) -> bool {
+    is_partition_mode
+}
+
+/// 目标盘上是否存在明确识别为 ESP 的分区（决定修复引导时是否要求 /s）。
+fn disk_has_esp(disks: &[(u32, DiskInfo)], phys: i64) -> bool {
+    disks
+        .iter()
+        .find(|(_, d)| d.physical_disk as i64 == phys)
+        .map(|(_, info)| {
+            info.partitions
+                .iter()
+                .any(|(_, p)| p.ptype.eq_ignore_ascii_case("ESP"))
+        })
+        .unwrap_or(false)
+}
+
+/// GHO 分区还原后按「安装逻辑」识别引导 / 系统分区盘符。
+///
+/// 与 WIM 安装的 `resolve_partition_letters` 同口径，但更精确一点：
+/// 分区还原只写了**一个**分区，Windows 盘符优先按 Ghost 的目标分区号
+/// （从 1 起）定位，而不是笼统取「第一个数据分区」——多数据分区的盘上
+/// 后者可能选错。ESP 仍按分区类型找；MBR / 无 ESP 时引导与系统同盘符。
+///
+/// 返回 `(boot, windows)`，均为 `"X:"` 形式；识别不到时对应项为空串。
+fn resolve_ghost_boot_letters(
+    disks: &[(u32, DiskInfo)],
+    phys: i64,
+    target_part: u32,
+) -> (String, String) {
+    let drive = |p: &PartitionInfo| format!("{}:", p.letter.trim().to_ascii_uppercase());
+    let Some((_, info)) = disks.iter().find(|(_, d)| d.physical_disk as i64 == phys) else {
+        return (String::new(), String::new());
+    };
+    let mut parts: Vec<_> = info.partitions.iter().map(|(_, p)| p).collect();
+    parts.sort_by_key(|p| p.number);
+
+    let esp = parts
+        .iter()
+        .find(|p| p.ptype.eq_ignore_ascii_case("ESP") && !p.letter.trim().is_empty())
+        .map(|p| drive(p))
+        .unwrap_or_default();
+
+    // 1) 优先按 Ghost 目标分区号精确定位 Windows 分区
+    let windows = parts
+        .iter()
+        .find(|p| p.number == target_part && !p.letter.trim().is_empty())
+        .map(|p| drive(p))
+        // 2) 目标分区号没匹配到（预览分区 / 枚举未收敛）：退回安装逻辑的
+        //    「跳过 ESP 与保留分区后的第一个数据分区」。
+        .or_else(|| {
+            parts
+                .iter()
+                .find(|p| {
+                    !p.ptype.eq_ignore_ascii_case("ESP")
+                        && !is_reserved_partition(p)
+                        && !p.letter.trim().is_empty()
+                })
+                .map(|p| drive(p))
+        })
+        .unwrap_or_default();
+
+    // MBR / 无 ESP：引导与系统在同一个 active 主分区（与安装逻辑一致）。
+    let boot = if esp.is_empty() { windows.clone() } else { esp };
+    (boot, windows)
+}
+
+/// GHO 分区还原后的引导修复：**与 WIM 安装同一套逻辑**。
+///
+/// 1. **识别分区**：先走安装的 `wait_for_partition_letters`（轮询 + 缺盘符
+///    补分配 + 严格解析），再按 Ghost 目标分区号精确定位 Windows 分区；
+///    严格识别失败时仍按目标号 / 第一个数据分区定位，不凭空猜盘符。
+/// 2. **修复引导**：调用与 `install_system` 完全相同的 `boot::repair_boot`
+///    （bootsect /nt60 + bcdboot /f all），不再使用旧版只跑 bcdboot 的
+///    GHO 专用路径。
+///
+/// 返回 `(成功标志, 输出文本)`；调用方只把失败记告警，不影响还原结果。
+fn repair_boot_like_install(phys: u32, target_part: u32) -> (bool, String) {
+    let need_esp = disk_has_esp(&crate::app::disk_info::enumerate(), phys as i64);
+    let strict = wait_for_partition_letters(phys, need_esp);
+    if let Err(err) = &strict {
+        log::warn!("GHO 引导修复: 安装的严格分区识别未收敛（{err}），改按目标分区号定位");
+    }
+    // 以补分配盘符之后的最新枚举为准，避免拿到空盘符。
+    let info = crate::app::disk_info::enumerate();
+    let (boot, windows) = {
+        let precise = resolve_ghost_boot_letters(&info, phys as i64, target_part);
+        if !precise.1.is_empty() {
+            precise
+        } else {
+            strict.unwrap_or_default()
+        }
+    };
+    if windows.is_empty() {
+        let err = format!(
+            "GHO 分区还原后未识别到可靠的引导/系统分区盘符（目标分区号 {target_part}）"
+        );
+        log::warn!("{err}");
+        return (false, err);
+    }
+    log::info!("GHO 分区还原后识别分区: 引导={boot}, 系统={windows}");
+    // 与 install_system 的调用形状一致：boot 同时充当 EFI 系统分区参数。
+    boot::repair_boot(&boot, &boot, &windows)
 }
 
 /// Ghost 命令执行（工作目录 + 捕获输出）。返回 (returncode) 或错误文本。
@@ -3478,6 +4038,49 @@ fn expand_vars(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 右下角三个按钮：范围收窄、变矮（更精致），但字体大小不变。
+    /// 用真实 Fl_Flex 布局验证——水平 Flex 会把子控件高度拉满整行，
+    /// 所以变矮靠按钮区子 Flex 的上下 margins 实现，这里直接触发 layout。
+    #[test]
+    fn footer_buttons_are_compact_with_unchanged_font() {
+        let foot_row_h = 52; // 正常档页脚行高
+        let gap = 8; // 正常档 foot_spacing
+        let group_w =
+            FOOT_BTN_SAVE_W + FOOT_BTN_LOAD_W + FOOT_BTN_INSTALL_W + 2 * gap;
+        let mut foot_btns = Flex::default().row().with_size(group_w, foot_row_h);
+        foot_btns.set_margins(0, FOOT_BTN_PAD_Y, 0, FOOT_BTN_PAD_Y);
+        foot_btns.set_spacing(gap);
+        let save = theme::secondary_button("保存当前方案");
+        foot_btns.fixed(&save, FOOT_BTN_SAVE_W);
+        let load = theme::secondary_button("加载方案");
+        foot_btns.fixed(&load, FOOT_BTN_LOAD_W);
+        let install = theme::primary_button("开始安装");
+        foot_btns.fixed(&install, FOOT_BTN_INSTALL_W);
+        foot_btns.end();
+        foot_btns.layout();
+
+        // 宽度都比旧版小
+        assert!(FOOT_BTN_SAVE_W < 116);
+        assert!(FOOT_BTN_LOAD_W < 92);
+        assert!(FOOT_BTN_INSTALL_W < 140);
+        assert_eq!(save.w(), FOOT_BTN_SAVE_W);
+        assert_eq!(load.w(), FOOT_BTN_LOAD_W);
+        assert_eq!(install.w(), FOOT_BTN_INSTALL_W);
+
+        // 高度 = 行高 - 上下留白，明显矮于整行
+        let btn_h = foot_row_h - 2 * FOOT_BTN_PAD_Y;
+        assert_eq!(btn_h, 36);
+        assert!(btn_h < foot_row_h);
+        assert_eq!(save.h(), btn_h);
+        assert_eq!(load.h(), btn_h);
+        assert_eq!(install.h(), btn_h);
+
+        // 字体大小保持原样：次级 12、主按钮 13
+        assert_eq!(save.label_size(), 12);
+        assert_eq!(load.label_size(), 12);
+        assert_eq!(install.label_size(), 13);
+    }
 
     /// 「当前方案」路径折行：优先在目录分隔符后断行，且不丢字符。
     #[test]
@@ -3664,6 +4267,412 @@ mod tests {
         let (ld, planned) = parse_leading_disk_part("0:3 (预览) 分区1    100.00GB    ntfs")
             .expect("should parse");
         assert_eq!((ld, planned), (0, 3));
+    }
+
+    // ==================== 分区后严格盘符解析 ====================
+
+    fn part(number: u32, ptype: &str, format: &str, letter: &str) -> PartitionInfo {
+        PartitionInfo {
+            number,
+            ptype: ptype.to_string(),
+            format: format.to_string(),
+            letter: letter.to_string(),
+            ..PartitionInfo::default()
+        }
+    }
+
+    fn disks_with(phys: u32, parts: Vec<PartitionInfo>) -> Vec<(u32, DiskInfo)> {
+        let partitions = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (format!("{phys}:{i}"), p))
+            .collect();
+        vec![(
+            phys,
+            DiskInfo {
+                physical_disk: phys,
+                partitions,
+                ..DiskInfo::default()
+            },
+        )]
+    }
+
+    /// GPT 标准布局：ESP=1 / MSR=2 / 数据=3，解析出 ESP 与第一个数据分区。
+    #[test]
+    fn gpt_esp_resolves() {
+        let disks = disks_with(
+            1,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part(2, "MSR", "", ""),
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 1, true),
+            LetterResolution::Resolved {
+                boot: "Z:".into(),
+                windows: "D:".into()
+            }
+        );
+    }
+
+    /// ESP 没盘符时要求补分配，绝不退化成把系统分区当引导分区。
+    #[test]
+    fn gpt_esp_without_letter_needs_fixup() {
+        let disks = disks_with(
+            1,
+            vec![
+                part(1, "ESP", "FAT32", ""),
+                part(2, "MSR", "", ""),
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 1, true),
+            LetterResolution::NeedEspLetter { part_number: 1 }
+        );
+    }
+
+    /// 系统分区没盘符时要求补分配。
+    #[test]
+    fn gpt_system_without_letter_needs_fixup() {
+        let disks = disks_with(
+            1,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part(2, "MSR", "", ""),
+                part(3, "Basic Data", "NTFS", ""),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 1, true),
+            LetterResolution::NeedSystemLetter { part_number: 3 }
+        );
+    }
+
+    /// 系统分区当前不是 NTFS（安装阶段会格式化）也必须选中它；
+    /// 且 MBR 下不能把后面的 FAT32 数据分区误当 ESP。
+    #[test]
+    fn mbr_first_data_partition_selected_even_if_fat32() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "FAT32", "FAT32", "c"),
+                part(2, "FAT32", "FAT32", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 0, false),
+            LetterResolution::Resolved {
+                boot: "C:".into(),
+                windows: "C:".into()
+            }
+        );
+    }
+
+    /// 按分区号数字排序，而不是 `phys:idx` 字符串排序（1:10 不能排到 1:2 前）。
+    #[test]
+    fn numeric_partition_order() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(10, "Basic Data", "NTFS", "j"),
+                part(2, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 0, false),
+            LetterResolution::Resolved {
+                boot: "D:".into(),
+                windows: "D:".into()
+            }
+        );
+    }
+
+    /// GPT 方案却找不到 ESP：明确判为结构异常，不静默退化。
+    #[test]
+    fn gpt_without_esp_is_invalid() {
+        let disks = disks_with(1, vec![part(1, "Basic Data", "NTFS", "d")]);
+        assert_eq!(
+            resolve_partition_letters(&disks, 1, true),
+            LetterResolution::Invalid("GPT 方案未找到 ESP 分区".to_string())
+        );
+    }
+
+    /// ESP 与系统分区盘符相同属于识别异常，不能拿去写引导。
+    #[test]
+    fn same_boot_and_system_letter_is_invalid() {
+        let disks = disks_with(
+            1,
+            vec![
+                part(1, "ESP", "FAT32", "d"),
+                part(2, "MSR", "", ""),
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 1, true),
+            LetterResolution::Invalid("ESP 与系统分区盘符相同，分区识别异常".to_string())
+        );
+    }
+
+    /// 目标盘还没枚举到时返回 NotReady，交给轮询重试。
+    #[test]
+    fn missing_disk_is_not_ready() {
+        assert_eq!(
+            resolve_partition_letters(&[], 1, true),
+            LetterResolution::NotReady
+        );
+    }
+
+    // ===== 现场回归：MSR 被标成 Unknown 时不得误选为系统分区 =====
+
+    /// 带容量的分区构造器：现场 MSR 是「无卷 + 小容量」，只看 ptype 认不出来。
+    fn part_sized(
+        number: u32,
+        ptype: &str,
+        format: &str,
+        letter: &str,
+        size_bytes: i64,
+    ) -> PartitionInfo {
+        PartitionInfo {
+            size_bytes,
+            ..part(number, ptype, format, letter)
+        }
+    }
+
+    /// 保留分区识别不依赖 ptype 字符串是否准确。
+    #[test]
+    fn reserved_partition_detection() {
+        // 明确类型名：无条件视为元数据分区。
+        for t in [
+            "MSR",
+            "msr",
+            "Recovery",
+            "OEM",
+            "BIOS Boot",
+            "GPT Protective",
+            "LDM Metadata",
+            "LDM Data",
+        ] {
+            assert!(
+                is_reserved_partition(&part(1, t, "", "")),
+                "{t} 应识别为保留分区"
+            );
+        }
+        // 类型没认出来 + 无卷 + 小容量：仍要按保留分区兜底识别。
+        assert!(is_reserved_partition(&part_sized(2, "Unknown", "", "", 16 * 1024 * 1024)));
+        assert!(is_reserved_partition(&part_sized(2, "", "", "", 260 * 1024 * 1024)));
+        // 有卷（有盘符或能读到文件系统）→ 一定是真实数据卷，绝不剔除。
+        assert!(!is_reserved_partition(&part_sized(2, "Unknown", "", "d", 16 * 1024 * 1024)));
+        assert!(!is_reserved_partition(&part_sized(2, "Unknown", "NTFS", "", 16 * 1024 * 1024)));
+        // 类型未识别但容量很大 → 不误剔除（可能是 GUID 未知的大数据分区）。
+        assert!(!is_reserved_partition(&part_sized(
+            2,
+            "Unknown",
+            "",
+            "",
+            100_i64 * 1024 * 1024 * 1024
+        )));
+        // 容量未知(0) 时不敢判定，避免误剔除。
+        assert!(!is_reserved_partition(&part(2, "Unknown", "", "")));
+        // ESP 由 esp_idx 单独识别，不算保留分区（它必须能被补分配盘符）。
+        assert!(!is_reserved_partition(&part(1, "ESP", "FAT32", "z")));
+        assert!(!is_reserved_partition(&part_sized(1, "ESP", "", "", 260 * 1024 * 1024)));
+    }
+
+    /// 事故复现：GUID 常量异常时 MSR 被标成 Unknown、无卷、16MB。
+    /// 分区 2 绝不能被当成系统分区，否则会对它 assign 报「没有指定卷」并中止安装。
+    #[test]
+    fn unknown_msr_like_partition_is_not_selected_as_system_partition() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part_sized(2, "Unknown", "", "", 16 * 1024 * 1024),
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 0, true),
+            LetterResolution::Resolved {
+                boot: "Z:".into(),
+                windows: "D:".into()
+            }
+        );
+    }
+
+    /// 同场景下系统分区暂未拿到盘符时，补分配目标必须是分区 3（数据分区），
+    /// 绝不能是分区 2（无卷 MSR）—— 这正是现场 diskpart 报
+    /// 「磁盘 0 分区 2 / 没有指定卷」的直接原因。
+    #[test]
+    fn system_letter_fixup_targets_data_partition_not_msr() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part_sized(2, "Unknown", "", "", 16 * 1024 * 1024),
+                part(3, "Basic Data", "NTFS", ""),
+            ],
+        );
+        assert_eq!(
+            resolve_partition_letters(&disks, 0, true),
+            LetterResolution::NeedSystemLetter { part_number: 3 }
+        );
+    }
+
+    /// 补分配前的二次校验能按分区号定位到无卷保留分区，拦住 assign。
+    #[test]
+    fn find_partition_by_number_locates_reserved_partition() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part_sized(2, "Unknown", "", "", 16 * 1024 * 1024),
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        let p = find_partition_by_number(&disks, 0, 2).expect("应找到分区 2");
+        assert!(
+            is_reserved_partition(p),
+            "分区 2 是无卷 MSR-like，补分配前必须能拦住"
+        );
+        assert!(find_partition_by_number(&disks, 0, 9).is_none());
+        assert!(find_partition_by_number(&disks, 7, 1).is_none());
+    }
+
+    // ===== 严格解析耗尽后的保守兜底 =====
+
+    /// GPT 兜底只看确实挂载了盘符的卷，并明确区分 ESP 与系统分区。
+    #[test]
+    fn fallback_letters_uses_mounted_volumes_only() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part_sized(2, "Unknown", "", "", 16 * 1024 * 1024), // 无卷 MSR，不可见
+                part(3, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            fallback_letters(&disks, 0, true),
+            Some(("Z:".into(), "D:".into()))
+        );
+    }
+
+    /// MBR / 无 ESP 兜底返回第一个已挂载的非保留卷，引导与系统同盘符。
+    #[test]
+    fn fallback_letters_mbr_returns_first_mounted_volume() {
+        let disks = disks_with(
+            0,
+            vec![
+                part_sized(1, "Unknown", "", "", 16 * 1024 * 1024), // 未挂载保留分区
+                part(2, "NTFS", "NTFS", "c"),
+                part(3, "NTFS", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            fallback_letters(&disks, 0, false),
+            Some(("C:".into(), "C:".into()))
+        );
+    }
+
+    /// GPT 兜底找不到明确的 ESP 卷时返回 None：绝不把系统分区当引导分区。
+    #[test]
+    fn fallback_letters_gpt_without_esp_volume_refuses() {
+        let disks = disks_with(
+            0,
+            vec![
+                part_sized(1, "Unknown", "", "", 260 * 1024 * 1024), // ESP 没盘符
+                part(2, "Basic Data", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(fallback_letters(&disks, 0, true), None);
+    }
+
+    /// 一个挂载卷都没有时兜底也必须放弃，不能凭空造盘符。
+    #[test]
+    fn fallback_letters_no_mounted_volume_refuses() {
+        let disks = disks_with(0, vec![part(1, "Basic Data", "NTFS", "")]);
+        assert_eq!(fallback_letters(&disks, 0, false), None);
+        assert_eq!(fallback_letters(&disks, 0, true), None);
+    }
+
+    // ===== GHO 修复引导联动 =====
+
+    /// 修复引导勾选态由 GHO 还原模式决定：硬盘还原不勾，分区还原勾选。
+    #[test]
+    fn gho_repair_boot_follows_restore_mode() {
+        assert!(!gho_repair_boot_checked(false), "硬盘还原不勾修复引导");
+        assert!(gho_repair_boot_checked(true), "分区还原勾选修复引导");
+    }
+
+    /// GHO 分区还原：按 Ghost 目标分区号精确定位 Windows 分区，
+    /// 而不是笼统取「第一个数据分区」（多数据分区场景会选错）。
+    #[test]
+    fn ghost_boot_letters_use_target_partition_number() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part_sized(2, "Unknown", "", "", 16 * 1024 * 1024), // 无卷 MSR
+                part(3, "Basic Data", "NTFS", "c"),                    // 别的数据分区
+                part(4, "Basic Data", "NTFS", "d"),                    // Ghost 目标分区
+            ],
+        );
+        assert_eq!(
+            resolve_ghost_boot_letters(&disks, 0, 4),
+            ("Z:".to_string(), "D:".to_string())
+        );
+        assert!(disk_has_esp(&disks, 0));
+    }
+
+    /// MBR / 无 ESP：引导与系统同盘符，与安装逻辑一致。
+    #[test]
+    fn ghost_boot_letters_mbr_same_letter() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "NTFS", "NTFS", "c"),
+                part(2, "NTFS", "NTFS", "d"),
+            ],
+        );
+        assert_eq!(
+            resolve_ghost_boot_letters(&disks, 0, 2),
+            ("D:".to_string(), "D:".to_string())
+        );
+        assert!(!disk_has_esp(&disks, 0));
+    }
+
+    /// 目标分区号没匹配到时回退到「第一个非 ESP / 非保留数据分区」。
+    #[test]
+    fn ghost_boot_letters_fallback_when_target_missing() {
+        let disks = disks_with(
+            0,
+            vec![
+                part(1, "ESP", "FAT32", "z"),
+                part(2, "Basic Data", "NTFS", "c"),
+            ],
+        );
+        assert_eq!(
+            resolve_ghost_boot_letters(&disks, 0, 9),
+            ("Z:".to_string(), "C:".to_string())
+        );
+    }
+
+    /// 目标盘不存在 / 全无盘符时返回空，绝不凭空造字母。
+    #[test]
+    fn ghost_boot_letters_refuse_when_unresolved() {
+        let disks = disks_with(0, vec![part(1, "Basic Data", "NTFS", "")]);
+        assert_eq!(
+            resolve_ghost_boot_letters(&disks, 0, 1),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            resolve_ghost_boot_letters(&disks, 7, 1),
+            (String::new(), String::new())
+        );
     }
 
 }

@@ -45,15 +45,22 @@ fn bootsect_cmd(system_partition: &str) -> Vec<String> {
 }
 
 /// bcdboot 命令形状（← `repair_boot` 第 2 步，抽出便于测试）
+///
+/// **盘符规避**：只有拿到合法的 ESP 盘符才带 `/s`。盘符为空 / 非法时省略
+/// `/s`，让 bcdboot 依据固件自行定位系统(ESP)分区 —— 这样既不会把引导写到
+/// 一个可能错误的盘符上，也不会生成 `bcdboot ... /s ""` 这种必然失败的命令。
 fn bcdboot_cmd(windows_partition: &str, system_partition: &str) -> Vec<String> {
-    vec![
+    let mut cmd = vec![
         "bcdboot".to_string(),
         format!("{windows_partition}\\Windows"),
-        "/s".to_string(),
-        system_partition.to_string(),
-        "/f".to_string(),
-        "all".to_string(), // 同时支持 BIOS(MBR) 与 UEFI 引导
-    ]
+    ];
+    if let Some(s) = normalize_drive_spec(system_partition) {
+        cmd.push("/s".to_string());
+        cmd.push(s);
+    }
+    cmd.push("/f".to_string());
+    cmd.push("all".to_string()); // 同时支持 BIOS(MBR) 与 UEFI 引导
+    cmd
 }
 
 /// 快速格式化分区（← `format_partition_quick`）
@@ -120,10 +127,14 @@ pub fn format_partition_quick(partition_letter: &str) -> (bool, String) {
     (true, output)
 }
 
-/// 修复系统引导（← `repair_boot`）
+/// 修复系统引导（← `repair_boot`；WIM 安装与 GHO 分区还原共用）。
 ///
 /// bootsect 失败仅告警并继续；bcdboot 失败才置 `all_ok = False`。
 /// 超时常量沿用 dism 模块（Python 的 `BOOTSECT_TIMEOUT` / `BCDEDIT_TIMEOUT`）。
+///
+/// 【GHO 分区还原】不再单独走「只跑 bcdboot」的路径，而是先由
+/// `ui::app::repair_boot_like_install` 识别目标盘的引导/系统分区，再调用
+/// 本函数，与 `install_system` 完全同口径（bootsect + bcdboot /f all）。
 pub fn repair_boot(
     boot_partition: &str,
     system_partition: &str,
@@ -138,12 +149,20 @@ pub fn repair_boot(
     let mut all_output: Vec<String> = Vec::new();
 
     // 1. bootsect 修复 MBR 和引导扇区
+    // 盘符无效时跳过：bootsect 必须作用在真实分区上，硬传错误字母没有意义，
+    // 交给后面的 bcdboot（不带 /s）自行定位系统分区。
     log::info!("执行 bootsect...");
-    let (ok, output) = run_command(&bootsect_cmd(system_partition), BOOTSECT_TIMEOUT, true);
-    all_output.push(format!("bootsect: {output}"));
-    if !ok {
-        log::warn!("bootsect 可能失败: {output}");
-        // 继续尝试 bcdboot
+    if let Some(s) = normalize_drive_spec(system_partition) {
+        let (ok, output) = run_command(&bootsect_cmd(&s), BOOTSECT_TIMEOUT, true);
+        all_output.push(format!("bootsect: {output}"));
+        if !ok {
+            log::warn!("bootsect 可能失败: {output}");
+            // 继续尝试 bcdboot
+        }
+    } else {
+        log::warn!(
+            "引导分区盘符无效 ({system_partition:?})，跳过 bootsect，由 bcdboot 自行定位系统分区"
+        );
     }
 
     // 2. bcdboot 创建引导文件（Windows 分区与 EFI 分区可能相同）
@@ -311,37 +330,6 @@ fn run_reg_command(args: &[&str], timeout_secs: u64) -> String {
     }
 }
 
-/// GHO 分区还原后的引导修复（← `gui.py::_on_gho_install` 的 bcdboot 段）。
-///
-/// 与 `repair_boot` 的区别：GHO 还原后**只跑 bcdboot**（Python 原版 likewise
-/// 只调 bcdboot，不调 bootsect）——GHO 本身已保留原 MBR/引导扇区，
-/// 只需重建 BCD。参数是查出来的 ESP 盘符与 Windows 盘符（而非分区键）。
-pub fn repair_boot_from_letters(esp_letter: &str, windows_letter: &str) -> (bool, String) {
-    let esp = normalize_drive_spec(esp_letter);
-    let win = normalize_drive_spec(windows_letter);
-    let (esp, win) = match (esp, win) {
-        (Some(e), Some(w)) => (e, w),
-        _ => {
-            let err = format!(
-                "GHO 分区还原后引导修复跳过: 盘符无效 (ESP={:?}, Windows={:?})",
-                esp_letter, windows_letter
-            );
-            log::warn!("{err}");
-            return (true, err);
-        }
-    };
-    log::info!("GHO 分区还原后修复引导: ESP={esp}, Windows={win}");
-    let cmd = bcdboot_cmd(&win, &esp);
-    log::info!("执行 bcdboot: {}", cmd.join(" "));
-    let (ok, output) = run_command(&cmd, BCDBOOT_TIMEOUT, true);
-    if ok {
-        log::info!("GHO 引导修复成功");
-    } else {
-        log::warn!("GHO 引导修复失败: {output}");
-    }
-    (ok, format!("bcdboot: {output}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +367,23 @@ mod tests {
         assert_eq!(
             bcdboot_cmd("D:", "B:"),
             ["bcdboot", "D:\\Windows", "/s", "B:", "/f", "all"]
+        );
+    }
+
+    /// 盘符规避：ESP 盘符为空 / 非法时省略 `/s`，绝不写出 `/s ""`。
+    #[test]
+    fn bcdboot_omits_s_when_esp_letter_invalid() {
+        for bad in ["", "  ", ":", "1:"] {
+            assert_eq!(
+                bcdboot_cmd("D:", bad),
+                ["bcdboot", "D:\\Windows", "/f", "all"],
+                "非法盘符 {bad:?} 应省略 /s"
+            );
+        }
+        // 单字母、带空格等合法输入仍会被规范化后带上 /s
+        assert_eq!(
+            bcdboot_cmd("D:", " z "),
+            ["bcdboot", "D:\\Windows", "/s", "Z:", "/f", "all"]
         );
     }
 }

@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::app::copy_tools::copy_tools_to_panther;
+use crate::app::copy_tools::copy_tools_to_public_desktop;
 use crate::app::install::dism::ProgressFn;
 use crate::utils::base_dir;
 
@@ -51,7 +51,7 @@ pub fn replace_language_placeholders(
 ///
 /// - `start "" /wait "<脚本>"`：`start` 的空标题参数不可省（否则带引号的
 ///   路径会被当成窗口标题）；`/wait` 保证脚本跑完再继续，日志顺序不串。
-/// - `if exist` 守卫：脚本可能没被复制到桌面（用户没勾「复制调试工具」），
+/// - `if exist` 守卫：脚本可能没被复制到公共桌面（用户没勾「复制调试工具」），
 ///   缺失时静默跳过，避免首次登录的 PowerShell 脚本块抛错中断后续步骤。
 pub fn build_run_after_command(script_path: &str) -> String {
     let path = script_path.trim();
@@ -65,8 +65,9 @@ pub fn build_run_after_command(script_path: &str) -> String {
 
 /// 替换 `%run_after%` 占位符（模板中位于 `C:\Windows\Setup\Scripts\unattend-01.cmd`）
 ///
-/// 该 .cmd 由 `FirstLogon.ps1` 在首次登录时调用，此时调试工具已被移动到
-/// 桌面，`%USERPROFILE%` 即当前用户目录，故默认路径可直接使用。
+/// 该 .cmd 由 `FirstLogon.ps1` 在首次登录时调用；2.1.0 起调试工具在**安装
+/// 阶段**就已落到公共桌面，默认路径用 `%PUBLIC%`（`C:\Users\Public`），
+/// 不再依赖首次登录脚本搬运。
 ///
 /// - 勾选 → 写入执行脚本的命令；
 /// - 未勾选 → 清空（等价于模板里没有这一行）。
@@ -112,8 +113,8 @@ fn normalize_windows_partition(windows_partition: &str) -> String {
     p
 }
 
-/// `os.path.join(盘符, "Windows", "panther")` 等价的盘符相对拼接
-/// （与 copy_tools 的 `panther_target_dir` 同一规则）
+/// 应答文件部署目录 `X:\Windows\panther`（Windows 安装引擎约定的位置，
+/// 与调试工具无关；2.1.0 起工具直接落到公共桌面）。
 fn panther_dir(windows_partition: &str) -> String {
     format!("{}\\Windows\\panther", normalize_windows_partition(windows_partition))
 }
@@ -269,8 +270,11 @@ pub fn optimize_system(
 
     // 复制调试工具（独立步骤）
     if copy_debug_tools {
-        let (ok_tools, output_tools) =
-            copy_tools_to_panther(windows_partition, progress_callback, tools_source_path);
+        let (ok_tools, output_tools) = copy_tools_to_public_desktop(
+            windows_partition,
+            progress_callback,
+            tools_source_path,
+        );
         all_output.push(format!("[调试工具] {output_tools}"));
         if !ok_tools {
             log::warn!("复制调试工具失败（不影响主流程）: {output_tools}");
@@ -305,6 +309,21 @@ mod tests {
         assert!(defaulted.contains("<Name>admin</Name>"));
     }
 
+    /// 2.1.0：`FirstLogon.ps1` 不再搬运调试工具，模板里也不该再引用
+    /// `Windows\panther\TestTools`（工具安装阶段已直接落到公共桌面）。
+    /// 但应答文件自身的 panther 清理、FirstLogon 调用必须保留。
+    #[test]
+    fn template_has_no_desktop_move_script() {
+        assert!(!UNATTEND_TEMPLATE.contains("Move-Item"));
+        assert!(!UNATTEND_TEMPLATE.contains("移动调试工具到桌面"));
+        assert!(!UNATTEND_TEMPLATE.contains("GetFolderPath('Desktop')"));
+        assert!(!UNATTEND_TEMPLATE
+            .to_lowercase()
+            .contains(r"panther\testtools"));
+        assert!(UNATTEND_TEMPLATE.contains("C:\\Windows\\Panther\\unattend.xml"));
+        assert!(UNATTEND_TEMPLATE.contains("FirstLogon.ps1"));
+    }
+
     /// ← 语言占位符替换（内置模板无此占位符时保持原样）
     #[test]
     fn language_placeholders() {
@@ -333,7 +352,7 @@ mod tests {
     fn optimize_output_join() {
         let parts = [
             "[应答文件] unattend.xml 已部署到 C:\\Windows\\panther\\unattend.xml".to_string(),
-            "[调试工具] 调试工具已复制到 C:\\Windows\\panther\\TestTools".to_string(),
+            "[调试工具] 调试工具已复制到 C:\\Users\\Public\\Desktop\\TestTools".to_string(),
         ];
         let joined = parts.join("\n");
         assert!(joined.starts_with("[应答文件] "));
@@ -349,12 +368,12 @@ mod tests {
         let on = replace_run_after_placeholder(
             UNATTEND_TEMPLATE,
             true,
-            r"%USERPROFILE%\Desktop\TestTools\run_after.bat",
+            r"%PUBLIC%\Desktop\TestTools\run_after.bat",
         );
         assert!(!on.contains("%run_after%"));
         assert!(on.contains(
-            "if exist \"%USERPROFILE%\\Desktop\\TestTools\\run_after.bat\" \
-             start \"\" /wait \"%USERPROFILE%\\Desktop\\TestTools\\run_after.bat\""
+            "if exist \"%PUBLIC%\\Desktop\\TestTools\\run_after.bat\" \
+             start \"\" /wait \"%PUBLIC%\\Desktop\\TestTools\\run_after.bat\""
         ));
 
         let off = replace_run_after_placeholder(UNATTEND_TEMPLATE, false, "ignored.bat");

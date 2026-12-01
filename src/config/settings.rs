@@ -44,7 +44,7 @@ pub struct AppConfig {
     /// 主题模式：auto / light / dark
     pub theme_mode: String,
     /// 「进系统后执行」的脚本路径（unattend.xml 中 `%run_after%` 占位符的
-    /// 替换内容；默认值为随调试工具一起复制到桌面的 `run_after.bat`）
+    /// 替换内容；默认值为随调试工具一起落到公共桌面的 `run_after.bat`）
     pub run_after: String,
     /// 「进系统后执行」复选框状态（与 copy_tools / deploy_unattend 同口径）
     pub run_after_enabled: bool,
@@ -52,9 +52,17 @@ pub struct AppConfig {
 
 /// 「进系统后执行」脚本默认路径（← config.ini 中 `run_after` 的默认值）
 ///
-/// 该脚本由 FirstLogon 阶段的 `unattend-01.cmd` 调用，此时调试工具已被
-/// `FirstLogon.ps1` 移动到桌面，故默认指向桌面 `TestTools\run_after.bat`。
-pub const DEFAULT_RUN_AFTER: &str = r"%USERPROFILE%\Desktop\TestTools\run_after.bat";
+/// 该脚本由 FirstLogon 阶段的 `unattend-01.cmd` 调用。2.1.0 起调试工具在
+/// **安装阶段**就直接落到公共桌面 `C:\Users\Public\Desktop\TestTools`
+/// （`%PUBLIC%` 即 `C:\Users\Public`），不再经 `Windows\panther` 中转，
+/// 也不再由 `FirstLogon.ps1` 搬运到当前用户桌面。
+pub const DEFAULT_RUN_AFTER: &str = r"%PUBLIC%\Desktop\TestTools\run_after.bat";
+
+/// 2.0.x 的旧默认路径：工具当时被搬到**当前用户**桌面。
+///
+/// 旧 config.ini 里若仍是这个值，加载时自动升级为新默认值，否则工具换了
+/// 位置后「进系统后执行脚本」会指向一个不存在的路径；用户自定义路径不动。
+pub const LEGACY_RUN_AFTER: &str = r"%USERPROFILE%\Desktop\TestTools\run_after.bat";
 
 /// 主题模式的合法取值（config.ini `theme_mode`）
 const THEME_MODES: [&str; 3] = ["auto", "light", "dark"];
@@ -159,9 +167,13 @@ impl AppConfig {
                 "tools_source_path" => cfg.tools_source_path = value.to_string(),
                 "restart_countdown_sec" => cfg.restart_countdown_sec = value.parse().unwrap_or(30),
                 "theme_mode" => cfg.theme_mode = normalize_theme_mode(value),
-                // 「进系统后执行」：值为脚本路径，缺省/留空时回退内置默认路径
+                // 「进系统后执行」：值为脚本路径，缺省/留空时回退内置默认路径；
+                // 2.0.x 的旧默认路径自动升级到公共桌面路径（自定义值原样保留）。
                 "run_after" => {
                     cfg.run_after = if value.is_empty() {
+                        DEFAULT_RUN_AFTER.to_string()
+                    } else if value.eq_ignore_ascii_case(LEGACY_RUN_AFTER) {
+                        info!("run_after 旧默认路径已升级为公共桌面路径");
                         DEFAULT_RUN_AFTER.to_string()
                     } else {
                         value.to_string()
@@ -226,13 +238,30 @@ mod tests {
         std::env::temp_dir().join(format!("sks_cfg_test_{}_{}.ini", tag, std::process::id()))
     }
 
-    /// `run_after` 默认值 = 桌面 TestTools\run_after.bat，勾选状态默认关闭
+    /// `run_after` 默认值 = 公共桌面 TestTools\run_after.bat，勾选状态默认关闭
     #[test]
     fn run_after_defaults() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.run_after, DEFAULT_RUN_AFTER);
-        assert_eq!(cfg.run_after, r"%USERPROFILE%\Desktop\TestTools\run_after.bat");
+        assert_eq!(cfg.run_after, r"%PUBLIC%\Desktop\TestTools\run_after.bat");
         assert!(!cfg.run_after_enabled);
+    }
+
+    /// 2.0.x 旧配置里的旧默认路径会自动升级，并写回 config.ini
+    #[test]
+    fn run_after_legacy_default_is_upgraded() {
+        let path = temp_cfg_path("legacy");
+        fs::write(
+            &path,
+            format!("[settings]\nrun_after = {LEGACY_RUN_AFTER}\n"),
+        )
+        .unwrap();
+        let loaded = AppConfig::load(Some(&path));
+        assert_eq!(loaded.run_after, DEFAULT_RUN_AFTER);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains(DEFAULT_RUN_AFTER), "升级后应写回新值:\n{content}");
+        assert!(!content.contains(LEGACY_RUN_AFTER), "旧值不应残留:\n{content}");
+        let _ = fs::remove_file(&path);
     }
 
     /// 保存后重新加载：run_after 路径与勾选状态保持不变
@@ -301,6 +330,39 @@ mod tests {
         let cfg = AppConfig::load(Some(&path));
         assert_eq!(cfg.theme_mode, "light");
 
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 初始化生成的 config.ini 不再包含任何注入驱动配置项
+    #[test]
+    fn config_has_no_driver_keys() {
+        let path = temp_cfg_path("no_drivers");
+        let _ = fs::remove_file(&path);
+        let cfg = AppConfig::load(Some(&path));
+        let content = fs::read_to_string(&path).expect("初始化应生成配置文件");
+        let lower = content.to_ascii_lowercase();
+        assert!(!lower.contains("install_drivers"), "实际:\n{content}");
+        assert!(!lower.contains("driverindexer"), "实际:\n{content}");
+        assert!(!lower.contains("driverspath"), "实际:\n{content}");
+        assert!(!lower.contains("注入驱动"), "实际:\n{content}");
+        assert_eq!(cfg.run_after, DEFAULT_RUN_AFTER);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 旧版 config.ini 里残留的注入驱动键被忽略，不影响其它配置读取
+    #[test]
+    fn legacy_driver_keys_are_ignored() {
+        let path = temp_cfg_path("legacy_drivers");
+        fs::write(
+            &path,
+            "[settings]\nInstallDrivers = true\nDriverIndexer_Path = X:\\di.exe\nDriversPath = W:\\drv\ncopy_tools = true\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(Some(&path));
+        assert!(cfg.copy_tools, "无关键应照常解析");
+        // load 会回写，残留的驱动键应被清掉
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.to_ascii_lowercase().contains("install_drivers"));
         let _ = fs::remove_file(&path);
     }
 }

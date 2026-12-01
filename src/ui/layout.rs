@@ -108,6 +108,7 @@ pub struct Layout {
     // ---------- 日志 ----------
     pub log_h: i32,
     pub log_min_h: i32,
+    /// 日志标题行高（左「运行日志」+ 右体积标签与导出/清空/打开目录按钮）。
     pub log_title_h: i32,
     pub log_pad_x: i32,
     pub log_pad_y: i32,
@@ -200,7 +201,8 @@ impl Layout {
         l.foot_spacing = 8;
         l.log_h = 168;
         l.log_min_h = 80;
-        l.log_title_h = 18;
+        // 18 → 22：标题行右侧要放体积标签 + 三个管理按钮，按钮字号 12px。
+        l.log_title_h = 22;
         l.log_pad_x = 12;
         l.log_pad_y = 8;
         l.log_pad_bottom = 10;
@@ -246,7 +248,8 @@ impl Layout {
         l.foot_spacing = 4;
         l.log_h = 132;
         l.log_min_h = 60;
-        l.log_title_h = 18;
+        // 18 → 20：同上，紧凑档按钮行略收一点。
+        l.log_title_h = 20;
         l.log_pad_x = 10;
         l.log_pad_y = 6;
         l.log_pad_bottom = 8;
